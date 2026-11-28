@@ -93,8 +93,18 @@ def make(**over):
                        "object": {"type": "commit", "sha": MAIN_SHA}},
          "claim_run": copy.deepcopy(CLAIM_RUN), "reviews": [],
          "pr_commits": [{"sha": HEAD, "author": {"login": IMPL}, "committer": {"login": "web-flow"}}],
-         "reviewer_permission": "none", "compare": {}}
+         "reviewer_permission": "none", "compare": {},
+         "pr_timeline": [{"event": "committed", "sha": HEAD}],
+         "branch_ci_runs": [copy.deepcopy(CI_RUN)]}
     f.update(over)
+    return f
+
+
+def with_commits(f, shas):
+    """Set a complete, consistent commit history ending at the PR head."""
+    f["pr_commits"] = [{"sha": sha, "author": {"login": IMPL}} for sha in shas]
+    f["pr"]["commits"] = f["pr_recheck"]["commits"] = len(shas)
+    f["pr_timeline"] = [{"event": "committed", "sha": sha} for sha in shas]
     return f
 
 
@@ -219,8 +229,7 @@ class ExactHeadTests(unittest.TestCase):
             with self.subTest(case=name):
                 f = make(comments=comments)
                 if name == "receipt other commit":
-                    f["pr_commits"].append({"sha": PRIOR, "author": {"login": IMPL}})
-                    f["pr"]["commits"] = f["pr_recheck"]["commits"] = 2
+                    with_commits(f, [PRIOR, HEAD])
                     f["compare"] = {PRIOR: "ahead"}
                 self.assertEqual(status(f), ga.NEEDS_REVIEW)
 
@@ -300,9 +309,7 @@ class AbaTests(unittest.TestCase):
         self.assertEqual(status(make(comments=[state_comment(), receipt(prefix="1234567")])),
                          ga.BLOCKED)
         twin = HEAD[:10] + "f" * 30
-        f = make()
-        f["pr_commits"].append({"sha": twin, "author": {"login": IMPL}})
-        f["pr"]["commits"] = f["pr_recheck"]["commits"] = 2
+        f = with_commits(make(), [twin, HEAD])
         self.assertEqual(status(f), ga.BLOCKED)
 
 
@@ -336,6 +343,9 @@ def routes_for(f):
         f"/repos/{REPO}/pulls/{NUMBER}/reviews?per_page=100": f["reviews"],
         f"/repos/{REPO}/pulls/{NUMBER}/commits?per_page=100": f["pr_commits"],
         f"/repos/{REPO}/collaborators/{BOT['login']}/permission": http_error(404, "Not Found"),
+        f"/repos/{REPO}/issues/{NUMBER}/timeline?per_page=100": f["pr_timeline"],
+        f"/repos/{REPO}/actions/workflows/tests.yml/runs?event=pull_request&branch=pilot%2FT-003&per_page=100":
+            {"workflow_runs": f["branch_ci_runs"], "total_count": len(f["branch_ci_runs"])},
     }
     return r
 
@@ -416,6 +426,149 @@ class FetchAndLedgerTests(unittest.TestCase):
             ledger.close()
             self.assertEqual((d.status, new), (ga.WAITING, ()))
             self.assertEqual(os.listdir(tmp), [])
+
+
+
+# ---------------------------------------------------------------------------
+# Revision round 1: regression tests for the Codex findings on PR #15.
+# ---------------------------------------------------------------------------
+
+
+class FinalSnapshotPauseTests(unittest.TestCase):
+    """P1: the pause label is honoured on the final PR snapshot too."""
+
+    def test_pause_added_during_collection_pauses(self):
+        f = make()
+        f["pr_recheck"]["labels"] = [{"name": "orchestrator-paused"}]
+        d = ga.evaluate(f)
+        self.assertEqual((d.status, d.actions), (ga.PAUSED, ()))
+
+    def test_label_change_or_missing_labels_block(self):
+        f = make()
+        f["pr_recheck"]["labels"] = [{"name": "something-else"}]
+        self.assertEqual(status(f), ga.BLOCKED)
+        for snapshot in ("pr", "pr_recheck"):
+            with self.subTest(snapshot=snapshot):
+                f = make()
+                f[snapshot]["labels"] = None
+                self.assertEqual(status(f), ga.BLOCKED)
+
+
+class SingleTaskTests(unittest.TestCase):
+    """P1: only the T-003 task, branch and claim are accepted."""
+
+    def test_other_task_is_blocked(self):
+        f = make()
+        f["task"] = dict(TASK, task_id="T-004", branch="pilot/T-004")
+        for snapshot in ("pr", "pr_recheck"):
+            f[snapshot]["head"]["ref"] = "pilot/T-004"
+        f["claim_ref"]["ref"] = "refs/lockcheck/task-T-004"
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("T-003", d.reasons[0])
+
+    def test_each_mismatch_alone_blocks(self):
+        cases = {
+            "task id": lambda f: f["task"].update(task_id="T-004"),
+            "task branch": lambda f: f["task"].update(branch="pilot/T-004"),
+            "pr branch": lambda f: f["pr"]["head"].update(ref="pilot/T-004"),
+            "claim ref": lambda f: f["claim_ref"].update(ref="refs/lockcheck/task-T-004"),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                f = make()
+                change(f)
+                self.assertEqual(status(f), ga.BLOCKED)
+
+
+class HeadHistoryTests(unittest.TestCase):
+    """P1: A->B->A is caught from the authoritative, complete PR timeline,
+    even when the intermediate head was neither reviewed nor tested."""
+
+    def test_untested_unreviewed_intermediate_head_is_caught(self):
+        # A (=HEAD) was reviewed and tested; B was pushed and replaced before
+        # any review or CI run; A was restored. Only the timeline shows it.
+        f = make()
+        f["pr_timeline"] = [{"event": "committed", "sha": HEAD},
+                            {"event": "committed", "sha": PRIOR},
+                            {"event": "head_ref_force_pushed"}]
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_every_head_rewrite_event_blocks(self):
+        for event in ("head_ref_force_pushed", "head_ref_deleted", "head_ref_restored",
+                      "reopened"):
+            with self.subTest(event=event):
+                f = make()
+                f["pr_timeline"].append({"event": event})
+                self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_incomplete_or_inconsistent_history_blocks(self):
+        cases = {
+            "timeline missing": lambda f: f.update(pr_timeline=None),
+            "timeline malformed": lambda f: f.update(pr_timeline=[None]),
+            "head commit not in timeline": lambda f: f.update(pr_timeline=[]),
+            "unknown commit in timeline": lambda f: f["pr_timeline"].append(
+                {"event": "committed", "sha": OTHER}),
+            "duplicate commit event": lambda f: f["pr_timeline"].append(
+                {"event": "committed", "sha": HEAD}),
+            "head not last commit": lambda f: with_commits(f, [HEAD, PRIOR]),
+            "branch CI history missing": lambda f: f.update(branch_ci_runs=[]),
+            "branch CI bad time": lambda f: f["branch_ci_runs"][0].update(created_at="x"),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                f = make()
+                change(f)
+                self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_newer_ci_run_for_other_head_blocks(self):
+        f = make()
+        f["branch_ci_runs"].append(dict(CI_RUN, id=701, head_sha=PRIOR,
+                                        created_at="2026-11-28T10:02:00Z"))
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_fast_forward_history_is_accepted(self):
+        f = with_commits(make(), [PRIOR, HEAD])
+        f["branch_ci_runs"].insert(0, dict(CI_RUN, id=699, head_sha=PRIOR,
+                                           created_at="2026-11-28T09:50:00Z"))
+        self.assertEqual(status(f), ga.READY)
+
+
+class StableKeyTests(unittest.TestCase):
+    """P2: one action identity per head, however much evidence accumulates."""
+
+    def test_extra_receipt_keeps_notification_key(self):
+        base = ga.evaluate(make()).actions[0]
+        more = make(comments=make()["comments"] + [receipt(cid=503, created="2026-11-28T10:20:00Z")])
+        again = ga.evaluate(more).actions[0]
+        self.assertEqual(again.key, base.key)
+        self.assertNotEqual(again.sources, base.sources)
+
+    def test_extra_review_keeps_fix_key(self):
+        one = make(comments=[state_comment(findings=True)], reviews=[review()])
+        two = make(comments=[state_comment(findings=True)],
+                   reviews=[review(), review(rid=602, submitted="2026-11-28T10:15:00Z")])
+        self.assertEqual(ga.evaluate(one).actions[0].key, ga.evaluate(two).actions[0].key)
+
+    def test_repeated_review_after_restart_does_not_renotify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = FakeGitHub(repo=REPO)
+            gh.routes.update(routes_for(make()))
+            ledger = ga.ActionLedger(tmp)
+            _, first = ga.run_once(gh, NUMBER, ledger)
+            ledger.close()
+            more = make(comments=make()["comments"] + [receipt(cid=503, created="2026-11-28T10:20:00Z")])
+            gh2 = FakeGitHub(repo=REPO)
+            gh2.routes.update(routes_for(more))
+            ledger = ga.ActionLedger(tmp)              # restart
+            d, second = ga.run_once(gh2, NUMBER, ledger)
+            ledger.close()
+            self.assertEqual((len(first), d.status, second), (1, ga.READY, ()))
+
+    def test_different_heads_get_different_keys(self):
+        f = make()
+        k1 = ga.evaluate(f).actions[0].key
+        self.assertNotEqual(k1, ga._key(ga.NOTIFY_OWNER_READY, REPO, NUMBER, PRIOR))
 
 
 if __name__ == "__main__":

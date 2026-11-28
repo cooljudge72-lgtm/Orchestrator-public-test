@@ -12,7 +12,9 @@ allowed paths, trusted CI and PR snapshot consistency. Added here (T-003
 Stage 3 criteria 3.1-3.8): Codex verdicts read directly from the configured
 reviewer identity, exact head binding with "after the head became current",
 A->B->A protection, the revision cap, the owner approval gate precondition,
-the ``orchestrator-paused`` kill switch, and a restart-safe action ledger.
+the ``orchestrator-paused`` kill switch (checked on both PR snapshots), the
+single-task boundary (T-003 only), complete head-change history from the PR
+timeline, and a restart-safe action ledger keyed per head.
 
 Limits (documented, not hidden): reviewer identity is GitHub's account data
 for the bot (login, id, type), not a cryptographic signature; whether the
@@ -27,12 +29,20 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 from dataclasses import dataclass
 
 from lockcheck import pilot_status
 from lockcheck.github_api import paginate
 
 PUBLIC_REPOSITORY = "cooljudge72-lgtm/Orchestrator-public-test"
+TASK_ID = "T-003"
+TASK_BRANCH = "pilot/T-003"
+CLAIM_REF = "refs/lockcheck/task-T-003"
+# Timeline events that rewrite or detach the PR head; any of them blocks,
+# because restoring an earlier head (A->B->A) always needs one of them.
+HEAD_REWRITE_EVENTS = frozenset({"head_ref_force_pushed", "head_ref_deleted",
+                                 "head_ref_restored", "reopened"})
 REPOSITORY_OWNER = "cooljudge72-lgtm"
 IMPLEMENTER_LOGIN = "forclaudeacc-maker"
 PAUSE_LABEL = "orchestrator-paused"
@@ -63,7 +73,7 @@ CODEX_REVIEWER = Reviewer("chatgpt-codex-connector[bot]", 199175422)
 @dataclass(frozen=True)
 class Action:
     kind: str
-    key: str          # idempotency key, stable for the same GitHub facts
+    key: str          # idempotency key: one per (kind, repository, PR, head)
     head_sha: str
     sources: tuple    # GitHub ids the action is derived from
 
@@ -105,6 +115,11 @@ def fetch_facts(client, number, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNE
     facts = pilot_status.fetch_facts(gh, repo, owner, number)
     facts["reviews"] = paginate(gh, f"/repos/{repo}/pulls/{number}/reviews")
     facts["pr_commits"] = paginate(gh, f"/repos/{repo}/pulls/{number}/commits")
+    facts["pr_timeline"] = paginate(gh, f"/repos/{repo}/issues/{number}/timeline")
+    branch = urllib.parse.quote(pilot_status._get(facts.get("pr"), "head", "ref") or "", safe="")
+    facts["branch_ci_runs"] = paginate(
+        gh, f"/repos/{repo}/actions/workflows/tests.yml/runs?event=pull_request&branch={branch}",
+        key="workflow_runs")
     try:
         perm = gh.call("GET", f"/repos/{repo}/collaborators/{reviewer.login}/permission")
         facts["reviewer_permission"] = (perm or {}).get("permission")
@@ -214,6 +229,50 @@ def _head_seen_at(facts, repo, pr):
     return min(times)
 
 
+def _labels(pr):
+    labels = (pr or {}).get("labels")
+    if not isinstance(labels, list) or not all(isinstance(l, dict) for l in labels):
+        return None
+    return frozenset(l.get("name") for l in labels)
+
+
+def _head_history_problem(f, repo, pr, head):
+    """Authoritative, complete head-change history, or the reason it fails.
+
+    Restoring an earlier head (A->B->A) always needs a non-fast-forward head
+    change, which GitHub records in the PR timeline; this holds even when the
+    intermediate head was never reviewed or tested. Completeness: the
+    timeline's commit events must equal the PR's complete commit list, and the
+    head must be the last PR commit.
+    """
+    timeline, commits = f.get("pr_timeline"), f.get("pr_commits")
+    if not isinstance(timeline, list) or not all(isinstance(e, dict) for e in timeline):
+        return "pull request timeline is missing or malformed"
+    if any(e.get("event") in HEAD_REWRITE_EVENTS for e in timeline):
+        return "pull request head was rewritten, deleted or reopened (A->B->A risk)"
+    shas = [c.get("sha") for c in commits]
+    if not shas or shas[-1] != head or len(set(shas)) != len(shas):
+        return "head is not the last pull request commit"
+    committed = [e.get("sha") for e in timeline if e.get("event") == "committed"]
+    if len(set(committed)) != len(committed) or set(committed) != set(shas):
+        return "timeline commits do not match the pull request commits (history incomplete)"
+    # Defence in depth: no trusted CI run for another head after this head.
+    runs = [r for r in f.get("branch_ci_runs") or [] if isinstance(r, dict)
+            and pilot_status._norm_path(r.get("path"), repo) == pilot_status.TESTS_WORKFLOW
+            and r.get("event") == "pull_request" and r.get("head_branch") == pr["head"]["ref"]]
+    if not isinstance(f.get("branch_ci_runs"), list) or not runs:
+        return "branch CI history is missing"
+    times = [(_time(r.get("created_at")), r.get("head_sha")) for r in runs]
+    if any(t is None for t, _ in times):
+        return "branch CI history has invalid times"
+    mine = [t for t, sha in times if sha == head]
+    if not mine:
+        return "branch CI history has no run for the head"
+    if any(sha != head and t > min(mine) for t, sha in times):
+        return "a CI run for another head is newer than this head (A->B->A)"
+    return ""
+
+
 def _approval_gate(rules):
     for rule in rules if isinstance(rules, list) else []:
         if isinstance(rule, dict) and rule.get("type") == "pull_request":
@@ -254,9 +313,19 @@ def _evaluate(f, repo, owner, reviewer, implementer):
         items = f.get(name)
         if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
             return blocked(f"{name} are missing or malformed")
-    labels = [lbl.get("name") for lbl in (pr or {}).get("labels") or [] if isinstance(lbl, dict)]
-    if PAUSE_LABEL in labels:
+    first, last = _labels(pr), _labels(f.get("pr_recheck"))
+    if (first is not None and PAUSE_LABEL in first) or (last is not None and PAUSE_LABEL in last):
         return Decision(PAUSED, (f"pull request carries the {PAUSE_LABEL!r} label",), head)
+    if first is None or last is None or first != last:
+        return blocked("pull request labels are missing or changed while facts were collected")
+
+    # Single task (3.1): only T-003, its canonical branch and its claim.
+    task = f.get("task")
+    if (not isinstance(task, dict) or task.get("task_id") != TASK_ID
+            or task.get("branch") != TASK_BRANCH
+            or pilot_status._get(pr, "head", "ref") != TASK_BRANCH
+            or pilot_status._get(f.get("claim_ref"), "ref") != CLAIM_REF):
+        return blocked("not the T-003 task, branch and claim")
 
     # Existing pilot-status checks: claim provenance (3.1), ruleset, allowed
     # paths, trusted CI, PR snapshot consistency. Owner verdict comments only
@@ -287,7 +356,10 @@ def _evaluate(f, repo, owner, reviewer, implementer):
     if base == pilot_status.NEEDS_REVISION:
         return Decision(NEEDS_REVISION, tuple(reasons), head)       # CI failed or owner verdict
 
-    # A->B->A (3.4): history of reviewed heads, read back from GitHub.
+    # A->B->A (3.4): authoritative head history, then reviewed heads.
+    problem = _head_history_problem(f, repo, pr, head)
+    if problem:
+        return blocked(problem)
     history, problem = reviewed_history(f, reviewer)
     if problem:
         return blocked(problem)
@@ -327,7 +399,8 @@ def _evaluate(f, repo, owner, reviewer, implementer):
         if not head_reviews:
             return Decision(NEEDS_REVIEW, ("reviewer findings not yet posted",), head)
         ids = tuple(sorted(str(r.get("id")) for r in head_reviews))
-        action = Action(REQUEST_FIX, _key(REQUEST_FIX, repo, pr["number"], head, *ids), head, ids)
+        # The key is per head, not per piece of evidence: one fix request per head.
+        action = Action(REQUEST_FIX, _key(REQUEST_FIX, repo, pr["number"], head), head, ids)
         return Decision(NEEDS_REVISION, (f"reviewer requested changes (round {rounds} of {limit})",),
                         head, (action,))
     if [r for r in reviews if r.get("commit_id") == head]:
@@ -338,7 +411,8 @@ def _evaluate(f, repo, owner, reviewer, implementer):
     if not receipts:
         return Decision(NEEDS_REVIEW, ("no reviewer no-findings receipt for the head",), head)
     ids = tuple(sorted(str(c.get("id")) for c in receipts)) + (str(comment.get("id")),)
-    action = Action(NOTIFY_OWNER_READY, _key(NOTIFY_OWNER_READY, repo, pr["number"], head, *ids),
+    # One owner notification per head, however many receipts arrive.
+    action = Action(NOTIFY_OWNER_READY, _key(NOTIFY_OWNER_READY, repo, pr["number"], head),
                     head, ids)
     return Decision(READY, ("claim, paths, CI, reviewer verdict and approval gate verified for the "
                             "head; merging needs the owner's approval",), head, (action,))
