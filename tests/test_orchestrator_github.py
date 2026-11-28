@@ -1,0 +1,422 @@
+"""SYNTHETIC tests for the read-only T-003 GitHub adapter (Stage 3).
+
+All GitHub data below is synthetic; no network call is made.
+"""
+
+import base64
+import copy
+import json
+import os
+import tempfile
+import unittest
+
+from orchestrator import github_adapter as ga
+from tests.fake_github import FakeGitHub, http_error
+
+REPO, OWNER, IMPL = ga.PUBLIC_REPOSITORY, ga.REPOSITORY_OWNER, ga.IMPLEMENTER_LOGIN
+HEAD, PRIOR, OTHER = "a" * 40, "b" * 40, "c" * 40
+MAIN_SHA, TAG_SHA, BLOB = "d" * 40, "e" * 40, "9" * 40
+NUMBER = 20
+BOT = {"login": "chatgpt-codex-connector[bot]", "id": 199175422, "type": "Bot"}
+TASK = {"task_id": "T-003", "agent": "claude", "branch": "pilot/T-003",
+        "allowed_paths": ["orchestrator/__init__.py", "orchestrator/state.py",
+                          "tests/test_orchestrator_state.py", "orchestrator/cycle.py",
+                          "tests/test_orchestrator_cycle.py", "orchestrator/github_adapter.py",
+                          "tests/test_orchestrator_github.py"],
+        "max_revision_rounds": 2}
+META = {"task_id": "T-003", "agent": "claude", "repo": REPO, "actor": OWNER,
+        "triggering_actor": OWNER, "workflow": ".github/workflows/claim-task.yml",
+        "ref": "refs/heads/main", "sha": MAIN_SHA, "run_id": "555", "run_attempt": "1"}
+CLAIM_RUN = {"id": 555, "repository": {"full_name": REPO}, "path": ".github/workflows/claim-task.yml",
+             "event": "workflow_dispatch", "actor": {"login": OWNER},
+             "triggering_actor": {"login": OWNER}, "head_branch": "main", "head_sha": MAIN_SHA,
+             "run_attempt": 1, "display_title": "claim-task T-003", "status": "completed",
+             "conclusion": "success", "updated_at": "2026-11-28T09:01:00Z"}
+CI_RUN = {"id": 700, "path": ".github/workflows/tests.yml", "event": "pull_request",
+          "head_sha": HEAD, "head_branch": "pilot/T-003", "repository": {"full_name": REPO},
+          "head_repository": {"full_name": REPO}, "pull_requests": [{"number": NUMBER}],
+          "run_attempt": 1, "status": "completed", "conclusion": "success",
+          "created_at": "2026-11-28T10:01:00Z"}
+JOB = {"id": 900, "run_id": 700, "run_attempt": 1, "head_sha": HEAD, "name": "unittest",
+       "status": "completed", "conclusion": "success",
+       "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/900"}
+CHECK = {"id": 900, "name": "unittest", "head_sha": HEAD, "status": "completed",
+         "conclusion": "success", "app": {"slug": "github-actions", "id": 15368}}
+RULES = [{"type": "deletion"}, {"type": "non_fast_forward"},
+         {"type": "pull_request", "parameters": {"required_approving_review_count": 1,
+                                                 "dismiss_stale_reviews_on_push": True,
+                                                 "require_last_push_approval": True}},
+         {"type": "required_status_checks", "parameters": {"required_status_checks": [
+             {"context": "unittest", "integration_id": 15368}]}}]
+
+
+def state_comment(commit=HEAD, findings=False, unresolved=None, status="completed",
+                  updated="2026-11-28T10:10:00Z", user=BOT, cid=501):
+    unresolved = findings if unresolved is None else unresolved
+    state = {"code_review": {"commit_sha": commit, "has_any_findings": findings,
+                             "has_unresolved_findings": unresolved, "status": status}}
+    return {"id": cid, "user": dict(user), "created_at": "2026-11-28T10:05:00Z",
+            "updated_at": updated, "body": "<!-- codex-pull-request-review-summary -->\n"
+            f"<!-- codex-review-state:v1 {json.dumps(state)} -->\nsummary"}
+
+
+def receipt(prefix=HEAD[:10], created="2026-11-28T10:09:00Z", user=BOT, cid=502,
+            text="Codex Review: Didn't find any major issues. Hooray!"):
+    return {"id": cid, "user": dict(user), "created_at": created, "updated_at": created,
+            "body": f"<!-- codex-review-receipt:v1 -->\n\n{text}\n\n**Reviewed commit:** `{prefix}`"}
+
+
+def review(commit=HEAD, submitted="2026-11-28T10:08:00Z", user=BOT, rid=601):
+    return {"id": rid, "user": dict(user), "state": "COMMENTED", "commit_id": commit,
+            "submitted_at": submitted, "body": "### Codex Review"}
+
+
+def make(**over):
+    owner_trigger = {"id": 500, "user": {"login": OWNER, "type": "User"},
+                     "created_at": "2026-11-28T10:04:00Z", "updated_at": "2026-11-28T10:04:00Z",
+                     "body": "@codex review"}
+    comments = over.pop("comments", [owner_trigger, state_comment(), receipt()])
+    pr = {"number": NUMBER, "state": "open", "merged": False, "created_at": "2026-11-28T10:00:00Z",
+          "changed_files": 2, "comments": len(comments), "commits": 1, "labels": [],
+          "user": {"login": IMPL},
+          "head": {"ref": "pilot/T-003", "sha": HEAD, "repo": {"full_name": REPO}},
+          "base": {"ref": "main", "sha": MAIN_SHA}}
+    f = {"owner": OWNER, "repo": REPO, "task": copy.deepcopy(TASK), "pr": pr,
+         "pr_recheck": copy.deepcopy(pr), "rules": copy.deepcopy(RULES),
+         "files": [{"filename": "orchestrator/github_adapter.py", "status": "added"},
+                   {"filename": "tests/test_orchestrator_github.py", "status": "added"}],
+         "comments": comments, "checks": [copy.deepcopy(CHECK)],
+         "tests_yml_main": BLOB, "tests_yml_head": BLOB,
+         "ci_runs": [copy.deepcopy(CI_RUN)], "ci_jobs": [copy.deepcopy(JOB)], "ci_jobs_for": (700, 1),
+         "claim_ref": {"ref": "refs/lockcheck/task-T-003", "object": {"type": "tag", "sha": TAG_SHA}},
+         "claim_tag": {"sha": TAG_SHA, "tag": "claim-T-003", "message": json.dumps(META) + "\n",
+                       "object": {"type": "commit", "sha": MAIN_SHA}},
+         "claim_run": copy.deepcopy(CLAIM_RUN), "reviews": [],
+         "pr_commits": [{"sha": HEAD, "author": {"login": IMPL}, "committer": {"login": "web-flow"}}],
+         "reviewer_permission": "none", "compare": {}}
+    f.update(over)
+    return f
+
+
+def status(f, **kw):
+    return ga.evaluate(f, **kw).status
+
+
+class ReadyPathTests(unittest.TestCase):
+    def test_ready_with_one_idempotent_notification(self):
+        d = ga.evaluate(make())
+        self.assertEqual(d.status, ga.READY, d.reasons)
+        self.assertEqual(d.head_sha, HEAD)
+        self.assertEqual([a.kind for a in d.actions], [ga.NOTIFY_OWNER_READY])
+        self.assertEqual(d.actions[0].key, ga.evaluate(make()).actions[0].key)
+
+    def test_only_request_kinds_exist(self):
+        kinds = {v for k, v in vars(ga).items() if k in ("REQUEST_FIX", "NOTIFY_OWNER_READY")}
+        self.assertEqual(kinds, {"REQUEST_FIX", "NOTIFY_OWNER_READY"})
+        self.assertFalse(any("merge" in k.lower() or "approve" in k.lower()
+                             for k in vars(ga) if k.isupper()))
+
+
+class PauseAndRepositoryTests(unittest.TestCase):
+    def test_pause_label_stops_everything(self):
+        f = make()
+        f["pr"]["labels"] = [{"name": "orchestrator-paused"}]
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.PAUSED)
+        self.assertEqual(d.actions, ())
+
+    def test_wrong_repository_blocks(self):
+        self.assertEqual(status(make(repo="someone/Orchestrator-public-test")), ga.BLOCKED)
+        self.assertEqual(status(make(), repo="cooljudge72-lgtm/private-judicial"), ga.BLOCKED)
+        self.assertEqual(status(make(owner="someone")), ga.BLOCKED)
+
+
+class ReusedPilotStatusChecksTests(unittest.TestCase):
+    def test_missing_claim_blocks(self):
+        self.assertEqual(status(make(claim_ref=None)), ga.BLOCKED)
+
+    def test_claim_created_after_pr_blocks(self):
+        f = make()
+        f["claim_run"]["updated_at"] = "2026-11-28T11:00:00Z"
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_file_outside_allowlist_blocks(self):
+        f = make()
+        f["files"][0]["filename"] = ".github/workflows/x.yml"
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_pr_changed_during_collection_blocks(self):
+        f = make()
+        f["pr_recheck"]["head"]["sha"] = OTHER
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_ci_waiting_and_failed(self):
+        f = make()
+        f["ci_runs"][0]["status"] = "in_progress"
+        self.assertEqual(status(f), ga.WAITING)
+        f = make()
+        f["ci_jobs"][0]["conclusion"] = "failure"
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.NEEDS_REVISION)
+        self.assertEqual(d.actions, ())
+
+
+class ApprovalGateTests(unittest.TestCase):
+    def test_owner_approval_gate_is_a_precondition(self):
+        for key, value in (("required_approving_review_count", 0),
+                           ("required_approving_review_count", True),
+                           ("dismiss_stale_reviews_on_push", False),
+                           ("require_last_push_approval", None)):
+            with self.subTest(key=key, value=value):
+                f = make()
+                f["rules"][2]["parameters"][key] = value
+                self.assertEqual(status(f), ga.BLOCKED)
+
+
+class ReviewerProvenanceTests(unittest.TestCase):
+    def test_impersonated_reviewer_is_ignored(self):
+        for user in ({**BOT, "id": 1}, {**BOT, "type": "User"},
+                     {"login": IMPL, "id": 359213492, "type": "User"},
+                     {"login": OWNER, "id": 345892891, "type": "User"}):
+            with self.subTest(user=user):
+                f = make(comments=[state_comment(user=user), receipt(user=user)])
+                self.assertEqual(status(f), ga.NEEDS_REVIEW)
+
+    def test_reviewer_with_push_access_blocks(self):
+        for perm in ("write", "maintain", "admin", None, "unknown"):
+            with self.subTest(permission=perm):
+                self.assertEqual(status(make(reviewer_permission=perm)), ga.BLOCKED)
+
+    def test_commit_attributed_to_reviewer_blocks(self):
+        for field in ("author", "committer"):
+            with self.subTest(field=field):
+                f = make()
+                f["pr_commits"][0][field] = {"login": BOT["login"]}
+                self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_self_review_configuration_blocks(self):
+        self.assertEqual(status(make(), implementer=BOT["login"]), ga.BLOCKED)
+        f = make()
+        f["pr"]["user"] = f["pr_recheck"]["user"] = {"login": BOT["login"]}
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_incomplete_commit_list_blocks(self):
+        self.assertEqual(status(make(pr_commits=[])), ga.BLOCKED)
+
+
+class ExactHeadTests(unittest.TestCase):
+    def test_stale_or_incomplete_verdict_is_not_accepted(self):
+        cases = {
+            "old commit": [state_comment(commit=PRIOR), receipt()],
+            "running": [state_comment(status="running"), receipt()],
+            "state before head": [state_comment(updated="2026-11-28T10:00:30Z"), receipt()],
+            "receipt other commit": [state_comment(), receipt(prefix=PRIOR[:10])],
+            "receipt before head": [state_comment(), receipt(created="2026-11-28T10:00:30Z")],
+            "no receipt": [state_comment()],
+            "no state": [receipt()],
+        }
+        for name, comments in cases.items():
+            with self.subTest(case=name):
+                f = make(comments=comments)
+                if name == "receipt other commit":
+                    f["pr_commits"].append({"sha": PRIOR, "author": {"login": IMPL}})
+                    f["pr"]["commits"] = f["pr_recheck"]["commits"] = 2
+                    f["compare"] = {PRIOR: "ahead"}
+                self.assertEqual(status(f), ga.NEEDS_REVIEW)
+
+    def test_no_trusted_ci_time_waits(self):
+        f = make()
+        del f["ci_runs"][0]["created_at"]
+        self.assertEqual(status(f), ga.WAITING)
+
+    def test_malformed_reviewer_state_blocks(self):
+        bad = state_comment()
+        bad["body"] = "<!-- codex-review-state:v1 {not json} -->"
+        for comments in ([state_comment(findings="no"), receipt()],
+                         [state_comment(findings=False, unresolved=True), receipt()],
+                         [bad, receipt()],
+                         [state_comment(), state_comment(cid=503), receipt()]):
+            with self.subTest(comments=len(comments)):
+                self.assertEqual(status(make(comments=comments)), ga.BLOCKED)
+
+    def test_no_findings_state_contradicted_by_review_blocks(self):
+        self.assertEqual(status(make(reviews=[review()])), ga.BLOCKED)
+
+
+class ChangesRequestedTests(unittest.TestCase):
+    def test_findings_on_head_request_one_fix(self):
+        f = make(comments=[state_comment(findings=True)], reviews=[review()])
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.NEEDS_REVISION, d.reasons)
+        self.assertEqual([(a.kind, a.sources) for a in d.actions], [(ga.REQUEST_FIX, ("601",))])
+
+    def test_findings_without_posted_review_wait(self):
+        f = make(comments=[state_comment(findings=True)])
+        self.assertEqual(status(f), ga.NEEDS_REVIEW)
+
+    def test_review_before_head_became_current_is_stale(self):
+        f = make(comments=[state_comment(findings=True)],
+                 reviews=[review(submitted="2026-11-28T10:00:30Z")])
+        self.assertEqual(status(f), ga.NEEDS_REVIEW)
+
+
+class RevisionCapTests(unittest.TestCase):
+    def history(self, prior_heads, current_findings=True):
+        reviews = [review(commit=sha, submitted=f"2026-11-28T09:{10 + i:02d}:00Z", rid=700 + i)
+                   for i, sha in enumerate(prior_heads)]
+        if current_findings:
+            reviews.append(review())
+        f = make(comments=[state_comment(findings=current_findings)], reviews=reviews,
+                 compare={sha: "ahead" for sha in prior_heads})
+        return f
+
+    def test_second_round_allowed(self):
+        self.assertEqual(status(self.history([PRIOR])), ga.NEEDS_REVISION)
+
+    def test_third_change_request_blocks(self):
+        self.assertEqual(status(self.history([PRIOR, OTHER])), ga.BLOCKED)
+
+
+class AbaTests(unittest.TestCase):
+    def test_reverted_head_blocks(self):
+        reviews = [review(commit=HEAD, submitted="2026-11-28T09:10:00Z", rid=701),
+                   review(commit=PRIOR, submitted="2026-11-28T09:20:00Z", rid=702)]
+        f = make(comments=[state_comment(findings=True)], reviews=reviews,
+                 compare={PRIOR: "ahead"})
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_head_must_descend_from_previously_reviewed_head(self):
+        for compare in ({PRIOR: "behind"}, {PRIOR: "diverged"}, {PRIOR: "identical"}, {}):
+            with self.subTest(compare=compare):
+                f = make(reviews=[review(commit=PRIOR, submitted="2026-11-28T09:10:00Z", rid=701)],
+                         compare=compare)
+                self.assertEqual(status(f), ga.BLOCKED)
+        f = make(comments=[state_comment(findings=True)],
+                 reviews=[review(commit=PRIOR, submitted="2026-11-28T09:10:00Z", rid=701), review()],
+                 compare={PRIOR: "ahead"})
+        self.assertEqual(status(f), ga.NEEDS_REVISION)
+
+    def test_unknown_or_ambiguous_receipt_commit_blocks(self):
+        self.assertEqual(status(make(comments=[state_comment(), receipt(prefix="1234567")])),
+                         ga.BLOCKED)
+        twin = HEAD[:10] + "f" * 30
+        f = make()
+        f["pr_commits"].append({"sha": twin, "author": {"login": IMPL}})
+        f["pr"]["commits"] = f["pr_recheck"]["commits"] = 2
+        self.assertEqual(status(f), ga.BLOCKED)
+
+
+class MalformedFactsTests(unittest.TestCase):
+    def test_malformed_facts_block_without_raising(self):
+        for facts in (None, {}, {"error": "x"}, make(pr=None), make(reviews=["x"]),
+                      make(comments=[None, 1])):
+            with self.subTest(facts=repr(facts)[:40]):
+                self.assertEqual(status(facts), ga.BLOCKED)
+
+
+def routes_for(f):
+    enc = base64.b64encode(json.dumps(TASK).encode()).decode()
+    r = {
+        f"/repos/{REPO}/pulls/{NUMBER}": f["pr"],
+        f"/repos/{REPO}/contents/tasks/T-003.json?ref=main": {"content": enc},
+        f"/repos/{REPO}/rules/branches/main": f["rules"],
+        f"/repos/{REPO}/pulls/{NUMBER}/files?per_page=100": f["files"],
+        f"/repos/{REPO}/issues/{NUMBER}/comments?per_page=100": f["comments"],
+        f"/repos/{REPO}/commits/{HEAD}/check-runs?per_page=100":
+            {"check_runs": f["checks"], "total_count": len(f["checks"])},
+        f"/repos/{REPO}/contents/.github/workflows/tests.yml?ref=main": {"type": "file", "sha": BLOB},
+        f"/repos/{REPO}/contents/.github/workflows/tests.yml?ref={HEAD}": {"type": "file", "sha": BLOB},
+        f"/repos/{REPO}/actions/workflows/tests.yml/runs?event=pull_request&head_sha={HEAD}&per_page=100":
+            {"workflow_runs": f["ci_runs"], "total_count": len(f["ci_runs"])},
+        f"/repos/{REPO}/actions/runs/700/attempts/1/jobs?per_page=100":
+            {"jobs": f["ci_jobs"], "total_count": len(f["ci_jobs"])},
+        f"/repos/{REPO}/git/ref/lockcheck/task-T-003": f["claim_ref"],
+        f"/repos/{REPO}/git/tags/{TAG_SHA}": f["claim_tag"],
+        f"/repos/{REPO}/actions/runs/555": f["claim_run"],
+        f"/repos/{REPO}/pulls/{NUMBER}/reviews?per_page=100": f["reviews"],
+        f"/repos/{REPO}/pulls/{NUMBER}/commits?per_page=100": f["pr_commits"],
+        f"/repos/{REPO}/collaborators/{BOT['login']}/permission": http_error(404, "Not Found"),
+    }
+    return r
+
+
+class FetchAndLedgerTests(unittest.TestCase):
+    def client(self, f=None):
+        gh = FakeGitHub(repo=REPO)
+        gh.routes.update(routes_for(f or make()))
+        return gh
+
+    def test_fetch_is_get_only_and_reaches_ready(self):
+        gh = self.client()
+        d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
+        self.assertEqual(d.status, ga.READY, d.reasons)
+        self.assertTrue(gh.requests)
+        self.assertEqual({m for m, _, _ in gh.requests}, {"GET"})
+
+    def test_read_only_guard_refuses_writes(self):
+        ro = ga.ReadOnlyGitHub(self.client())
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                with self.assertRaises(ga.ReadOnlyViolation):
+                    ro.request(method, f"/repos/{REPO}/pulls/{NUMBER}/merge")
+        with self.assertRaises(ga.ReadOnlyViolation):
+            ro.request("GET", "/x", body={"a": 1})
+
+    def test_restart_does_not_repeat_notification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = ga.ActionLedger(tmp)
+            d1, new1 = ga.run_once(self.client(), NUMBER, first)
+            first.close()
+            second = ga.ActionLedger(tmp)            # simulated restart
+            d2, new2 = ga.run_once(self.client(), NUMBER, second)
+            second.close()
+            self.assertEqual((d1.status, d2.status), (ga.READY, ga.READY))
+            self.assertEqual(len(new1), 1)
+            self.assertEqual(new2, ())
+            self.assertEqual(os.listdir(tmp), [new1[0].key])
+
+    def test_concurrent_ledgers_record_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = ga.ActionLedger(tmp), ga.ActionLedger(tmp)
+            key = "f" * 64
+            self.assertEqual([a.record(key), b.record(key)], [True, False])
+            a.close()
+            b.close()
+
+    def test_ledger_rejects_bad_keys_and_symlinked_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            for key in ("", "../x", "F" * 64, 123):
+                with self.subTest(key=key):
+                    with self.assertRaises(ValueError):
+                        ledger.record(key)
+            ledger.close()
+            link = os.path.join(tmp, "link")
+            os.symlink(tmp, link)
+            with self.assertRaises(OSError):
+                ga.ActionLedger(link)
+
+    def test_fetch_failure_blocks(self):
+        gh = self.client()
+        del gh.routes[f"/repos/{REPO}/pulls/{NUMBER}/reviews?per_page=100"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            d, new = ga.run_once(gh, NUMBER, ledger)
+            ledger.close()
+            self.assertEqual(d.status, ga.BLOCKED)
+            self.assertEqual(new, ())
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_blocked_or_waiting_records_nothing(self):
+        f = make()
+        f["ci_runs"][0]["status"] = "in_progress"
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            d, new = ga.run_once(self.client(f), NUMBER, ledger)
+            ledger.close()
+            self.assertEqual((d.status, new), (ga.WAITING, ()))
+            self.assertEqual(os.listdir(tmp), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
