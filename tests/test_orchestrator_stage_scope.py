@@ -190,6 +190,64 @@ class DeclarationTests(unittest.TestCase):
                 self.assertIsNone(gate(comments, files("a/three.py"), records=records)[0])
 
 
+class FreshnessTests(unittest.TestCase):
+    """PR #19 review: owner comments must be current in both reads before
+    declarations are picked out."""
+
+    def setUp(self):
+        self.ordinary = {"id": 6, "user": {"login": OWNER, "type": "User"},
+                         "performed_via_github_app": None, "body": "@codex review",
+                         "created_at": T, "updated_at": T}
+        self.comments = [self.ordinary, decl(7, 3)]
+
+    def test_consistent_reads_pass(self):
+        self.assertEqual(gate(self.comments, files("a/three.py")), (3, ""))
+
+    def test_ordinary_comment_edited_between_reads_blocks(self):
+        # REST still shows "@codex review"; GraphQL already shows a newer edit
+        # (for example into "ORCHESTRATOR-STAGE T-009 1").
+        recs = records_for(self.comments)
+        recs[0]["lastEditedAt"] = "2026-11-29T10:05:00Z"
+        stage, problem = gate(self.comments, files("a/three.py"), records=recs)
+        self.assertIsNone(stage)
+        self.assertEqual(problem, "owner comment 6 has an edit history newer than the REST read")
+
+    def test_edit_already_in_the_rest_version_passes(self):
+        edited = dict(self.ordinary, updated_at="2026-11-29T10:05:00Z")
+        recs = records_for([edited, decl(7, 3)])
+        recs[0]["lastEditedAt"] = "2026-11-29T10:05:00Z"
+        self.assertEqual(gate([edited, decl(7, 3)], files("a/three.py"), records=recs), (3, ""))
+
+    def test_owner_comment_only_in_graphql_blocks(self):
+        recs = records_for(self.comments) + [record(9)]
+        stage, problem = gate(self.comments, files("a/three.py"), records=recs)
+        self.assertIsNone(stage)
+        self.assertEqual(problem, "owner comments differ between the REST and GraphQL reads")
+
+    def test_owner_comment_missing_from_graphql_blocks(self):
+        recs = records_for(self.comments)[1:]
+        stage, problem = gate(self.comments, files("a/three.py"), records=recs)
+        self.assertIsNone(stage)
+        self.assertEqual(problem, "owner comment 6 has no matching provenance record")
+
+    def test_invalid_edit_times_block(self):
+        for last, updated in (("soon", T), (5, T), ("2026-11-29T10:05:00Z", None),
+                              ("2026-11-29T10:05:00Z", "later")):
+            with self.subTest(last=last, updated=updated):
+                ordinary = dict(self.ordinary, updated_at=updated)
+                recs = records_for([ordinary, decl(7, 3)])
+                recs[0]["lastEditedAt"] = last
+                self.assertIsNone(gate([ordinary, decl(7, 3)], files("a/three.py"),
+                                       records=recs)[0])
+
+    def test_other_users_comments_are_not_part_of_this_check(self):
+        other = {"id": 8, "user": {"login": "someone", "type": "User"}, "body": "hi",
+                 "created_at": T, "updated_at": T}
+        recs = records_for(self.comments)   # no record for the other user's comment
+        self.assertEqual(gate(self.comments + [other], files("a/three.py"), records=recs),
+                         (3, ""))
+
+
 class ManifestTests(unittest.TestCase):
     def blocked(self, task, contains):
         stage, problem = gate([decl(1, 1)], files("a/one.py"), task=task)

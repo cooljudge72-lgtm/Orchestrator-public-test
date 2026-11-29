@@ -17,6 +17,12 @@ Rules (all fail closed; any problem blocks):
   not record) therefore leaves the same or a lower stage, or none: it can
   only tighten the rule or block, never widen it. To withdraw a stage
   authorization the owner closes the PR; lowering a declaration blocks.
+* Snapshot freshness: the REST comments and the GraphQL edit records are
+  read at different moments. Before declarations are picked out, every owner
+  comment must have exactly one GraphQL record, no GraphQL edit may be newer
+  than the REST version, and the owner's comments must be the same set in
+  both reads. Otherwise an ordinary comment edited into (or a new comment
+  posted as) a declaration between the reads could be missed.
 * The manifest's ``stages`` are ``"1"``..``"k"``, each a non-empty list of
   unique paths, pairwise disjoint, whose union is exactly ``allowed_paths``.
 
@@ -82,6 +88,42 @@ def _unedited_record(node):
             and type(edits.get("totalCount")) is int and edits.get("totalCount") == 0)
 
 
+def _graph_login(node):
+    author = node.get("author")
+    return author.get("login") if isinstance(author, dict) else None
+
+
+def _freshness_problem(comments, records, owner):
+    """'' if every owner comment read through REST is still current in the
+    GraphQL read and the owner's comments are the same set in both."""
+    rest_ids = []
+    for c in comments:
+        user = c.get("user")
+        if not isinstance(user, dict) or user.get("login") != owner:
+            continue
+        cid = c.get("id")
+        if type(cid) is not int:
+            return "an owner comment has no valid id"
+        rest_ids.append(cid)
+        found = [n for n in records.get(cid, []) if _graph_login(n) == owner]
+        if len(found) != 1:
+            return f"owner comment {cid} has no matching provenance record"
+        last = found[0].get("lastEditedAt")
+        if last is not None:
+            updated = c.get("updated_at")
+            if (not isinstance(last, str) or not TIMESTAMP.fullmatch(last)
+                    or not isinstance(updated, str) or not TIMESTAMP.fullmatch(updated)
+                    or last > updated):
+                return f"owner comment {cid} has an edit history newer than the REST read"
+    if len(set(rest_ids)) != len(rest_ids):
+        return "owner comments have duplicate ids"
+    graph_ids = {cid for cid, nodes in records.items()
+                 for n in nodes if _graph_login(n) == owner}
+    if graph_ids != set(rest_ids):
+        return "owner comments differ between the REST and GraphQL reads"
+    return ""
+
+
 def declared_stage(comments, comment_records, owner, task_id, stages):
     """(stage, problem) from the owner's stage declarations.
 
@@ -95,6 +137,9 @@ def declared_stage(comments, comment_records, owner, task_id, stages):
     records = {}
     for node in comment_records:
         records.setdefault(node.get("databaseId"), []).append(node)
+    problem = _freshness_problem(comments, records, owner)
+    if problem:
+        return None, problem
     declarations = []
     for c in comments:
         user, body = c.get("user"), c.get("body")

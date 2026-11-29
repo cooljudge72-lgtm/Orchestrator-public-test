@@ -1266,6 +1266,22 @@ class StageScopeGateTests(unittest.TestCase):
         rec["lastEditedAt"] = "2026-11-28T10:30:00Z"
         self.assertBlockedByStage(f, "edit history")
 
+    def test_owner_comment_edited_between_reads_blocks(self):
+        # PR #19 review: the owner's "@codex review" (id 500) is edited after
+        # the REST read, e.g. into a lower declaration; GraphQL shows the edit.
+        f = make()
+        self.assertEqual(status(f), ga.READY)
+        rec = next(n for n in graph_pull(f)["comments"]["nodes"] if n["databaseId"] == 500)
+        rec["lastEditedAt"] = "2026-11-28T10:30:00Z"
+        self.assertBlockedByStage(f, "owner comment 500 has an edit history newer")
+
+    def test_owner_comment_appearing_between_reads_blocks(self):
+        f = make()
+        extra = node(declaration("ORCHESTRATOR-STAGE T-003 1", cid=540))
+        graph_pull(f)["comments"]["nodes"].append(extra)
+        graph_pull(f)["comments"]["totalCount"] += 1
+        self.assertBlockedByStage(f, "differ between the REST and GraphQL reads")
+
     def test_incomplete_comment_provenance_blocks(self):
         for change in (lambda f: graph_pull(f)["comments"]["pageInfo"].update(hasNextPage=True),
                        lambda f: f.update(edit_provenance={"errors": [{"message": "x"}]})):
