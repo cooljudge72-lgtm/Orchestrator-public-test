@@ -56,6 +56,7 @@ REQUEST_FIX, NOTIFY_OWNER_READY = "REQUEST_FIX", "NOTIFY_OWNER_READY"
 SHA = re.compile(r"[0-9a-f]{40}")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 STATE_MARKER = re.compile(r"<!-- codex-review-state:v1 (\{.*?\}) -->", re.S)
+STATE_TOKEN = "codex-review-state:v1"
 RECEIPT_MARKER = "<!-- codex-review-receipt:v1 -->"
 NO_FINDINGS = "Didn't find any major issues"
 REVIEWED_COMMIT = re.compile(r"\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`")
@@ -267,12 +268,33 @@ def _edit_provenance_problem(f, reviewer):
             records[(kind, node.get("databaseId"))] = node
     evidence = [("comments", c) for c in f.get("comments") or []] + \
                [("reviews", r) for r in f.get("reviews") or []]
+    # Snapshot consistency: REST and GraphQL are read at different moments.
+    # The reviewer's items must be exactly the same set in both, so a review
+    # posted (or a comment added) between the two reads blocks.
+    rest_ids = {(kind, item.get("id")) for kind, item in evidence
+                if _is_reviewer(item.get("user"), reviewer)}
+    graph_ids = {key for key, node in records.items()
+                 if _actor_is_reviewer(node.get("author"), reviewer)}
+    if rest_ids != graph_ids:
+        return "reviewer evidence differs between the REST and GraphQL snapshots"
     for kind, item in evidence:
         if not _is_reviewer(item.get("user"), reviewer):
             continue
         node = records.get((kind, item.get("id")))
         if node is None or not _actor_is_reviewer(node.get("author"), reviewer):
             return "reviewer evidence has no matching provenance record"
+        if kind == "comments":
+            # The comment text read through REST must be the latest version
+            # covered by the edit history: an edit after the REST read, or a
+            # REST edit the history does not show, blocks.
+            created, updated = _time(item.get("created_at")), _time(item.get("updated_at"))
+            last = node.get("lastEditedAt")
+            if not created or not updated:
+                return "reviewer comment has no valid REST times"
+            if last is not None and (_time(last) is None or last > updated):
+                return "reviewer comment was edited after the REST snapshot"
+            if updated != created and last is None:
+                return "reviewer comment edit is missing from the edit history"
         edits = _connection(node.get("userContentEdits"))
         if edits is None:
             return "reviewer evidence has an incomplete edit history"
@@ -288,16 +310,20 @@ def _edit_provenance_problem(f, reviewer):
 
 def _review_state(facts, reviewer):
     """The reviewer's summary state comment: (comment, code_review) or problem."""
-    found = []
+    tokens, found = 0, []
     for c in facts.get("comments") or []:
         if not isinstance(c, dict) or not _is_reviewer(c.get("user"), reviewer):
             continue
-        for raw in STATE_MARKER.findall(c.get("body") or ""):
-            found.append((c, raw))          # every marker, not one per comment
-    if not found:
+        body = c.get("body") or ""
+        tokens += body.count(STATE_TOKEN)   # every marker, whatever its payload
+        for raw in STATE_MARKER.findall(body):
+            found.append((c, raw))
+    if tokens == 0:
         return None, None, ""
-    if len(found) != 1:
+    if tokens != 1:
         return None, None, "more than one reviewer state marker"
+    if len(found) != 1:
+        return None, None, "reviewer state marker is malformed"
     comment, raw = found[0]
     try:
         state = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
@@ -578,17 +604,22 @@ class ActionLedger:
 
     def _create(self, dir_fd, key):
         """Durably create ``key`` in ``dir_fd``; False if it already existed."""
+        created = True
         try:
             fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
                          dir_fd=dir_fd)
         except FileExistsError:
-            return False
+            # Existence alone is not durability: the creator may have failed
+            # or not yet finished its fsync. Sync the existing record (never
+            # following a symlink) and its directory before relying on it.
+            created = False
+            fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
         os.fsync(dir_fd)
-        return True
+        return created
 
     def _exists(self, dir_fd, key):
         try:
@@ -642,9 +673,13 @@ def run_once(client, number, ledger, **config):
     if decision.status not in (READY, NEEDS_REVISION):
         return decision, ()
     deliver = []
-    for action in decision.actions:
-        if ledger.is_acknowledged(action.key):
-            continue
-        ledger.persist_pending(action.key)      # durable before it is issued
-        deliver.append(action)
+    try:
+        for action in decision.actions:
+            if ledger.is_acknowledged(action.key):
+                continue
+            ledger.persist_pending(action.key)  # durable before it is issued
+            deliver.append(action)
+    except OSError as exc:                       # not durable: issue nothing
+        return Decision(BLOCKED, (f"action ledger is not durable: {type(exc).__name__}",),
+                        decision.head_sha), ()
     return decision, tuple(deliver)

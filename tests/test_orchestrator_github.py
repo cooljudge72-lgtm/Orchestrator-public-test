@@ -113,10 +113,16 @@ def actor(user):
 
 
 def node(item):
-    return {"databaseId": item.get("id"), "author": actor(item.get("user")),
-            "lastEditedAt": None, "editor": None,
-            "userContentEdits": {"totalCount": 0, "pageInfo": {"hasNextPage": False},
-                                 "nodes": []}}
+    """GraphQL record consistent with the REST item: a REST edit (updated_at
+    after created_at) appears as an edit by the author in the history."""
+    who = actor(item.get("user"))
+    edited = item.get("updated_at") not in (None, item.get("created_at"))
+    edits = [{"editor": who}, {"editor": who}] if edited else []
+    return {"databaseId": item.get("id"), "author": who,
+            "lastEditedAt": item.get("updated_at") if edited else None,
+            "editor": who if edited else None,
+            "userContentEdits": {"totalCount": len(edits), "pageInfo": {"hasNextPage": False},
+                                 "nodes": edits}}
 
 
 def provenance_for(f):
@@ -133,10 +139,14 @@ _LAST = object()
 
 
 def edit(f, kind, item_id, editors, last=_LAST):
-    """Mark a provenance record as edited by ``editors`` (GraphQL actors)."""
+    """Mark a record as edited by ``editors`` (GraphQL actors), consistently
+    in both snapshots (the REST comment's updated_at moves with the edit)."""
     pull = f["edit_provenance"]["data"]["repository"]["pullRequest"]
     rec = next(n for n in pull[kind]["nodes"] if n["databaseId"] == item_id)
     rec["lastEditedAt"] = "2026-11-28T10:30:00Z"
+    for item in f.get(kind) or []:
+        if isinstance(item, dict) and item.get("id") == item_id and kind == "comments":
+            item["updated_at"] = "2026-11-28T10:30:00Z"
     rec["editor"] = editors[-1] if last is _LAST else last
     rec["userContentEdits"] = {"totalCount": len(editors), "pageInfo": {"hasNextPage": False},
                                "nodes": [{"editor": e} for e in editors]}
@@ -880,9 +890,10 @@ class EditProvenanceTests(unittest.TestCase):
         cases = {
             "editor unknown": lambda: edit(make(), "comments", 501, [BOT_ACTOR], last=None),
             "ghost edit entry": lambda: edit(make(), "comments", 501, [None]),
-            "editor without edit time": lambda: self._set(make(), 501, editor=BOT_ACTOR),
+            # 502 (the receipt) is unedited in both snapshots.
+            "editor without edit time": lambda: self._set(make(), 502, editor=BOT_ACTOR),
             "edits without edit time": lambda: self._set(
-                make(), 501, userContentEdits={"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                make(), 502, userContentEdits={"totalCount": 1, "pageInfo": {"hasNextPage": False},
                                                "nodes": [{"editor": BOT_ACTOR}]}),
             "user typed as reviewer": lambda: edit(make(), "comments", 501,
                                                    [dict(BOT_ACTOR, __typename="User")]),
@@ -910,7 +921,7 @@ class EditProvenanceTests(unittest.TestCase):
             "edit history next page": lambda f: pull(f)["comments"]["nodes"][1][
                 "userContentEdits"]["pageInfo"].update(hasNextPage=True),
             "edit history count mismatch": lambda f: pull(f)["comments"]["nodes"][1][
-                "userContentEdits"].update(totalCount=2),
+                "userContentEdits"].update(totalCount=3),
             "record missing": lambda f: pull(f)["comments"]["nodes"].pop(1),
             "author mismatch": lambda f: pull(f)["comments"]["nodes"][1].update(author=IMPL_ACTOR),
         }
@@ -994,6 +1005,155 @@ class LedgerDurabilityTests(unittest.TestCase):
             with mock.patch.object(ga.os, "fsync", side_effect=OSError("synthetic")):
                 with self.assertRaises(OSError):
                     ga.ActionLedger(tmp)
+
+
+
+# ---------------------------------------------------------------------------
+# PR #17 revision round 1: the three findings of the review of 779e955.
+# ---------------------------------------------------------------------------
+
+
+def graph_pull(f):
+    return f["edit_provenance"]["data"]["repository"]["pullRequest"]
+
+
+class SnapshotConsistencyTests(unittest.TestCase):
+    """P1: REST evidence and the later GraphQL snapshot must agree."""
+
+    def test_consistent_snapshots_are_accepted(self):
+        self.assertEqual(status(make()), ga.READY)
+
+    def test_review_posted_between_the_two_reads_blocks(self):
+        f = make()
+        extra = node(review(rid=777, submitted="2026-11-28T10:40:00Z"))
+        graph_pull(f)["reviews"]["nodes"].append(extra)
+        graph_pull(f)["reviews"]["totalCount"] += 1
+        d = ga.evaluate(f)
+        self.assertEqual((d.status, d.actions), (ga.BLOCKED, ()))
+
+    def test_reviewer_comment_only_in_graphql_blocks(self):
+        f = make()
+        extra = node(receipt(cid=777, created="2026-11-28T10:40:00Z"))
+        graph_pull(f)["comments"]["nodes"].append(extra)
+        graph_pull(f)["comments"]["totalCount"] += 1
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_reviewer_item_only_in_rest_blocks(self):
+        f = make()
+        graph_pull(f)["comments"]["nodes"] = [n for n in graph_pull(f)["comments"]["nodes"]
+                                             if n["databaseId"] != 502]
+        graph_pull(f)["comments"]["totalCount"] -= 1
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_summary_edited_after_rest_read_blocks(self):
+        f = make()
+        rec = next(n for n in graph_pull(f)["comments"]["nodes"] if n["databaseId"] == 501)
+        rec["lastEditedAt"] = "2026-11-28T10:45:00Z"          # newer than REST updated_at
+        rec["userContentEdits"]["nodes"].append({"editor": BOT_ACTOR})
+        rec["userContentEdits"]["totalCount"] += 1
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_rest_edit_missing_from_history_blocks(self):
+        f = make()
+        rec = next(n for n in graph_pull(f)["comments"]["nodes"] if n["databaseId"] == 501)
+        rec.update(lastEditedAt=None, editor=None,
+                   userContentEdits={"totalCount": 0, "pageInfo": {"hasNextPage": False},
+                                     "nodes": []})
+        self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_invalid_rest_times_block(self):
+        st = state_comment()
+        st["updated_at"] = "yesterday"
+        self.assertEqual(status(make(comments=[st, receipt()])), ga.BLOCKED)
+
+
+class StrictMarkerTests(unittest.TestCase):
+    """P1: every state marker counts, whatever its payload."""
+
+    def test_malformed_extra_marker_in_same_comment_blocks(self):
+        for extra in ("[]", "not json", "", "{"):
+            with self.subTest(extra=extra):
+                st = state_comment()
+                st["body"] += f"\n<!-- codex-review-state:v1 {extra} -->"
+                self.assertEqual(status(make(comments=[st, receipt()])), ga.BLOCKED)
+
+    def test_malformed_extra_marker_in_separate_comment_blocks(self):
+        other = receipt(cid=503, created="2026-11-28T10:09:30Z")
+        other["body"] = "<!-- codex-review-state:v1 [] -->"
+        self.assertEqual(status(make(comments=[state_comment(), receipt(), other])),
+                         ga.BLOCKED)
+
+    def test_single_marker_with_non_object_payload_blocks(self):
+        for payload in ("[]", "null", "1", '"x"'):
+            with self.subTest(payload=payload):
+                st = state_comment()
+                st["body"] = f"<!-- codex-review-state:v1 {payload} -->"
+                self.assertEqual(status(make(comments=[st, receipt()])), ga.BLOCKED)
+
+    def test_marker_text_from_other_users_is_ignored(self):
+        noise = {"id": 600, "user": {"login": IMPL, "id": 359213492, "type": "User"},
+                 "created_at": "2026-11-28T10:06:00Z", "updated_at": "2026-11-28T10:06:00Z",
+                 "body": "<!-- codex-review-state:v1 [] -->"}
+        self.assertEqual(status(make(comments=[state_comment(), receipt(), noise])), ga.READY)
+
+
+class DurablePendingTests(unittest.TestCase):
+    """P2: an existing pending record is synced before it is relied on."""
+
+    def client(self, f=None):
+        f = f or make()
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
+        return gh
+
+    def test_existing_record_is_synced_before_use(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            key = "c" * 64
+            # Another process created the record but has not synced it yet.
+            open(os.path.join(tmp, "pending", key), "w").close()
+            calls = []
+            real = os.fsync
+            with mock.patch.object(ga.os, "fsync", lambda fd: (calls.append(fd), real(fd))[1]):
+                ledger.persist_pending(key)
+            self.assertGreaterEqual(len(calls), 2)          # the record and its directory
+            self.assertIn(ledger._pending, calls)
+            ledger.close()
+
+    def test_failed_sync_issues_nothing_and_is_retried(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            with mock.patch.object(ga.os, "fsync", side_effect=OSError("synthetic")):
+                d1, a1 = ga.run_once(self.client(), NUMBER, ledger)
+                d2, a2 = ga.run_once(self.client(), NUMBER, ledger)   # record exists now
+            self.assertEqual((d1.status, a1), (ga.BLOCKED, ()))
+            self.assertEqual((d2.status, a2), (ga.BLOCKED, ()))
+            d3, a3 = ga.run_once(self.client(), NUMBER, ledger)       # sync works again
+            ledger.close()
+            self.assertEqual((d3.status, len(a3)), (ga.READY, 1))
+
+    def test_symlinked_pending_record_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            key = "b" * 64
+            target = os.path.join(tmp, "elsewhere")
+            open(target, "w").close()
+            os.symlink(target, os.path.join(tmp, "pending", key))
+            with self.assertRaises(OSError):
+                ledger.persist_pending(key)
+            ledger.close()
+
+    def test_concurrent_creation_both_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = ga.ActionLedger(tmp), ga.ActionLedger(tmp)
+            key = "a" * 64
+            a.persist_pending(key)
+            b.persist_pending(key)                  # existing record: synced, no error
+            self.assertEqual(a.unacknowledged(), [key])
+            a.close()
+            b.close()
 
 
 if __name__ == "__main__":
