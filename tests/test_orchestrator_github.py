@@ -97,7 +97,68 @@ def make(**over):
          "pr_timeline": [{"event": "committed", "sha": HEAD}],
          "branch_ci_runs": [copy.deepcopy(CI_RUN)]}
     f.update(over)
+    if "edit_provenance" not in over:
+        f["edit_provenance"] = provenance_for(f)
     return f
+
+
+def actor(user):
+    """GraphQL actor for a REST user (bots drop the [bot] suffix in GraphQL)."""
+    user = user if isinstance(user, dict) else {}
+    login = str(user.get("login", ""))
+    if user.get("type") == "Bot":
+        return {"__typename": "Bot", "login": login.replace("[bot]", ""),
+                "databaseId": user.get("id")}
+    return {"__typename": "User", "login": login, "databaseId": user.get("id")}
+
+
+def node(item):
+    return {"databaseId": item.get("id"), "author": actor(item.get("user")),
+            "lastEditedAt": None, "editor": None,
+            "userContentEdits": {"totalCount": 0, "pageInfo": {"hasNextPage": False},
+                                 "nodes": []}}
+
+
+def provenance_for(f):
+    def conn(items):
+        nodes = [node(i) for i in items or [] if isinstance(i, dict)]
+        return {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes}
+    comments = f.get("comments") if isinstance(f.get("comments"), list) else []
+    reviews = f.get("reviews") if isinstance(f.get("reviews"), list) else []
+    return {"data": {"repository": {"pullRequest": {"comments": conn(comments),
+                                                     "reviews": conn(reviews)}}}}
+
+
+_LAST = object()
+
+
+def edit(f, kind, item_id, editors, last=_LAST):
+    """Mark a provenance record as edited by ``editors`` (GraphQL actors)."""
+    pull = f["edit_provenance"]["data"]["repository"]["pullRequest"]
+    rec = next(n for n in pull[kind]["nodes"] if n["databaseId"] == item_id)
+    rec["lastEditedAt"] = "2026-11-28T10:30:00Z"
+    rec["editor"] = editors[-1] if last is _LAST else last
+    rec["userContentEdits"] = {"totalCount": len(editors), "pageInfo": {"hasNextPage": False},
+                               "nodes": [{"editor": e} for e in editors]}
+    return f
+
+
+BOT_ACTOR = actor(BOT)
+IMPL_ACTOR = {"__typename": "User", "login": IMPL, "databaseId": 359213492}
+
+
+class GraphFake(FakeGitHub):
+    """FakeGitHub that also answers the one fixed GraphQL query."""
+
+    def __init__(self, provenance, **kw):
+        super().__init__(**kw)
+        self.provenance = provenance
+
+    def request(self, method, path, body=None):
+        if method == "POST" and path == "/graphql":
+            self.requests.append((method, path, body))
+            return self.provenance, {}
+        return super().request(method, path, body)
 
 
 def with_commits(f, shas):
@@ -352,16 +413,20 @@ def routes_for(f):
 
 class FetchAndLedgerTests(unittest.TestCase):
     def client(self, f=None):
-        gh = FakeGitHub(repo=REPO)
-        gh.routes.update(routes_for(f or make()))
+        f = f or make()
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
         return gh
 
-    def test_fetch_is_get_only_and_reaches_ready(self):
+    def test_fetch_is_get_only_plus_the_fixed_query(self):
         gh = self.client()
         d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
         self.assertEqual(d.status, ga.READY, d.reasons)
-        self.assertTrue(gh.requests)
-        self.assertEqual({m for m, _, _ in gh.requests}, {"GET"})
+        posts = [r for r in gh.requests if r[0] != "GET"]
+        self.assertEqual(posts, [("POST", "/graphql", {
+            "query": ga.EDIT_PROVENANCE_QUERY,
+            "variables": {"owner": "cooljudge72-lgtm", "name": "Orchestrator-public-test",
+                          "number": NUMBER}})])
 
     def test_read_only_guard_refuses_writes(self):
         ro = ga.ReadOnlyGitHub(self.client())
@@ -556,14 +621,15 @@ class StableKeyTests(unittest.TestCase):
 
     def test_repeated_review_after_restart_does_not_renotify(self):
         with tempfile.TemporaryDirectory() as tmp:
-            gh = FakeGitHub(repo=REPO)
-            gh.routes.update(routes_for(make()))
+            base = make()
+            gh = GraphFake(base["edit_provenance"], repo=REPO)
+            gh.routes.update(routes_for(base))
             ledger = ga.ActionLedger(tmp)
             _, first = ga.run_once(gh, NUMBER, ledger)
             ledger.acknowledge(first[0].key)           # delivered
             ledger.close()
             more = make(comments=make()["comments"] + [receipt(cid=503, created="2026-11-28T10:20:00Z")])
-            gh2 = FakeGitHub(repo=REPO)
+            gh2 = GraphFake(more["edit_provenance"], repo=REPO)
             gh2.routes.update(routes_for(more))
             ledger = ga.ActionLedger(tmp)              # restart
             d, second = ga.run_once(gh2, NUMBER, ledger)
@@ -584,8 +650,9 @@ class StableKeyTests(unittest.TestCase):
 
 class TwoPhaseLedgerTests(unittest.TestCase):
     def client(self, f=None):
-        gh = FakeGitHub(repo=REPO)
-        gh.routes.update(routes_for(f or make()))
+        f = f or make()
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
         return gh
 
     def test_action_is_pending_before_it_is_issued(self):
@@ -734,6 +801,199 @@ class TwoPhaseLedgerTests(unittest.TestCase):
         self.assertIn("AT-LEAST-ONCE", doc)
         self.assertIn("never exactly-once", doc)
         self.assertIn("idempotency key", doc)
+
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 attempt 2: the five consolidated Codex findings on PR #15.
+# ---------------------------------------------------------------------------
+
+
+class GraphQLGuardTests(unittest.TestCase):
+    """Criterion 3.9: only the one fixed, read-only GraphQL query is allowed."""
+
+    def body(self, **change):
+        b = {"query": ga.EDIT_PROVENANCE_QUERY,
+             "variables": {"owner": "cooljudge72-lgtm", "name": "Orchestrator-public-test",
+                           "number": NUMBER}}
+        b.update(change)
+        return b
+
+    def guard(self):
+        return ga.ReadOnlyGitHub(GraphFake({"data": {}}, repo=REPO))
+
+    def test_fixed_query_is_allowed(self):
+        self.assertEqual(self.guard().call("POST", "/graphql", self.body()), {"data": {}})
+
+    def test_query_is_read_only_text(self):
+        q = ga.EDIT_PROVENANCE_QUERY
+        self.assertTrue(q.startswith("query EditProvenance("))
+        self.assertNotIn("mutation", q.lower())
+        self.assertNotIn("subscription", q.lower())
+
+    def test_anything_else_is_refused(self):
+        bad = [
+            ("POST", "/graphql", self.body(query="mutation { deleteRef(input: {}) { clientMutationId } }")),
+            ("POST", "/graphql", self.body(query=ga.EDIT_PROVENANCE_QUERY + " ")),
+            ("POST", "/graphql", self.body(query="subscription { x }")),
+            ("POST", "/graphql", self.body(variables={"owner": "a", "name": "b", "number": 1, "x": 1})),
+            ("POST", "/graphql", self.body(variables={"owner": "a", "name": "b", "number": "1"})),
+            ("POST", "/graphql", self.body(variables={"owner": "a", "name": "b", "number": True})),
+            ("POST", "/graphql", self.body(variables={"owner": "a", "name": "b", "number": 0})),
+            ("POST", "/graphql", dict(self.body(), operationName="x")),
+            ("POST", "/graphql", None),
+            ("POST", f"/repos/{REPO}/pulls/{NUMBER}/merge", self.body()),
+            ("PUT", "/graphql", self.body()),
+            ("GET", "/graphql", self.body()),
+        ]
+        for method, path, body in bad:
+            with self.subTest(method=method, path=path, body=repr(body)[:60]):
+                with self.assertRaises(ga.ReadOnlyViolation):
+                    self.guard().request(method, path, body)
+
+
+class EditProvenanceTests(unittest.TestCase):
+    """Finding 1 / criterion 3.10: edits by anyone but the reviewer block."""
+
+    def test_unedited_reviewer_evidence_is_accepted(self):
+        self.assertEqual(status(make()), ga.READY)
+
+    def test_edit_by_another_identity_blocks_each_kind_of_evidence(self):
+        cases = {
+            "state comment": lambda: edit(make(), "comments", 501, [BOT_ACTOR, IMPL_ACTOR]),
+            "receipt": lambda: edit(make(), "comments", 502, [BOT_ACTOR, IMPL_ACTOR]),
+            "review": lambda: edit(make(comments=[state_comment(findings=True)],
+                                        reviews=[review()]),
+                                   "reviews", 601, [BOT_ACTOR, IMPL_ACTOR]),
+            "earlier edit by writer, last by bot": lambda: edit(
+                make(), "comments", 502, [BOT_ACTOR, IMPL_ACTOR, BOT_ACTOR]),
+        }
+        for name, build in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(status(build()), ga.BLOCKED)
+
+    def test_edit_by_the_reviewer_itself_is_accepted(self):
+        self.assertEqual(status(edit(make(), "comments", 501, [BOT_ACTOR, BOT_ACTOR])),
+                         ga.READY)
+
+    def test_unknown_or_inconsistent_editor_blocks(self):
+        cases = {
+            "editor unknown": lambda: edit(make(), "comments", 501, [BOT_ACTOR], last=None),
+            "ghost edit entry": lambda: edit(make(), "comments", 501, [None]),
+            "editor without edit time": lambda: self._set(make(), 501, editor=BOT_ACTOR),
+            "edits without edit time": lambda: self._set(
+                make(), 501, userContentEdits={"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                                               "nodes": [{"editor": BOT_ACTOR}]}),
+            "user typed as reviewer": lambda: edit(make(), "comments", 501,
+                                                   [dict(BOT_ACTOR, __typename="User")]),
+            "wrong reviewer id": lambda: edit(make(), "comments", 501,
+                                              [dict(BOT_ACTOR, databaseId=1)]),
+        }
+        for name, build in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(status(build()), ga.BLOCKED)
+
+    def _set(self, f, item_id, **fields):
+        for rec in f["edit_provenance"]["data"]["repository"]["pullRequest"]["comments"]["nodes"]:
+            if rec["databaseId"] == item_id:
+                rec.update(fields)
+        return f
+
+    def test_incomplete_or_missing_provenance_blocks(self):
+        def pull(f):
+            return f["edit_provenance"]["data"]["repository"]["pullRequest"]
+        cases = {
+            "missing": lambda f: f.update(edit_provenance=None),
+            "graphql errors": lambda f: f["edit_provenance"].update(errors=[{"message": "x"}]),
+            "comments next page": lambda f: pull(f)["comments"]["pageInfo"].update(hasNextPage=True),
+            "reviews count mismatch": lambda f: pull(f)["reviews"].update(totalCount=5),
+            "edit history next page": lambda f: pull(f)["comments"]["nodes"][1][
+                "userContentEdits"]["pageInfo"].update(hasNextPage=True),
+            "edit history count mismatch": lambda f: pull(f)["comments"]["nodes"][1][
+                "userContentEdits"].update(totalCount=2),
+            "record missing": lambda f: pull(f)["comments"]["nodes"].pop(1),
+            "author mismatch": lambda f: pull(f)["comments"]["nodes"][1].update(author=IMPL_ACTOR),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                f = make()
+                change(f)
+                if name == "record missing":
+                    pull(f)["comments"]["totalCount"] -= 1
+                self.assertEqual(status(f), ga.BLOCKED)
+
+
+class ReceiptBindingTests(unittest.TestCase):
+    """Finding 2: a receipt must have exactly one reviewed-commit binding."""
+
+    def test_several_bindings_block(self):
+        for second in (PRIOR[:10], HEAD[:10]):
+            with self.subTest(second=second):
+                r = receipt()
+                r["body"] += f"\n**Reviewed commit:** `{second}`"
+                f = with_commits(make(comments=[state_comment(), r]), [PRIOR, HEAD])
+                f["compare"] = {PRIOR: "ahead"}
+                self.assertEqual(status(f), ga.BLOCKED)
+
+    def test_receipt_without_binding_blocks(self):
+        r = receipt()
+        r["body"] = r["body"].replace("**Reviewed commit:**", "Reviewed:")
+        self.assertEqual(status(make(comments=[state_comment(), r])), ga.BLOCKED)
+
+
+class StateJsonTests(unittest.TestCase):
+    """Findings 3 and 5: duplicate keys and several markers block."""
+
+    def test_duplicate_keys_block(self):
+        bodies = [
+            '{"code_review": {"commit_sha": "%s", "has_any_findings": true, '
+            '"has_any_findings": false, "has_unresolved_findings": false, '
+            '"status": "completed"}}' % HEAD,
+            '{"code_review": {"commit_sha": "%s", "has_any_findings": false, '
+            '"has_unresolved_findings": false, "status": "completed"}, '
+            '"code_review": {"commit_sha": "%s", "has_any_findings": false, '
+            '"has_unresolved_findings": false, "status": "completed"}}' % (PRIOR, HEAD),
+        ]
+        for raw in bodies:
+            with self.subTest(raw=raw[:50]):
+                st = state_comment()
+                st["body"] = f"<!-- codex-review-state:v1 {raw} -->"
+                self.assertEqual(status(make(comments=[st, receipt()])), ga.BLOCKED)
+
+    def test_several_markers_in_one_comment_block(self):
+        clean, dirty = state_comment(), state_comment(findings=True)
+        clean["body"] += "\n" + dirty["body"]
+        self.assertEqual(status(make(comments=[clean, receipt()])), ga.BLOCKED)
+
+
+class LedgerDurabilityTests(unittest.TestCase):
+    """Finding 4: new ledger subdirectories are made durable before use."""
+
+    def test_root_is_fsynced_after_creating_subdirectories(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            real = os.fsync
+
+            def spy(fd):
+                calls.append(fd)
+                return real(fd)
+
+            with mock.patch.object(ga.os, "fsync", spy):
+                ledger = ga.ActionLedger(tmp)
+            try:
+                self.assertIn(ledger._root, calls)
+                self.assertTrue(os.path.isdir(os.path.join(tmp, "pending")))
+                self.assertTrue(os.path.isdir(os.path.join(tmp, "acked")))
+            finally:
+                ledger.close()
+
+    def test_fsync_failure_fails_closed(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ga.os, "fsync", side_effect=OSError("synthetic")):
+                with self.assertRaises(OSError):
+                    ga.ActionLedger(tmp)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 
 It reads one pull request's facts from GitHub and decides, fail closed, what
 the loop may do next. It never writes to GitHub: every request goes through
-``ReadOnlyGitHub``, which refuses any method other than GET. It never
+``ReadOnlyGitHub``, which allows only GET plus one fixed, read-only GraphQL
+query that reads comment and review edit provenance (criterion 3.9). It never
 approves, merges, pushes, edits rulesets, deletes refs or starts agents. Its
 only outputs are a decision and idempotent *requests* (ask the implementer for
 a fix, notify the owner) that a caller may act on.
@@ -60,6 +61,23 @@ NO_FINDINGS = "Didn't find any major issues"
 REVIEWED_COMMIT = re.compile(r"\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`")
 
 
+# Criterion 3.9: the ONLY non-GET request the adapter may send. A fixed,
+# read-only GraphQL query (no mutation, no subscription); only the typed
+# variables owner, name and number. It reads the edit provenance of the PR's
+# issue comments and reviews. Connections are read once with first: 100;
+# any further page means completeness cannot be shown, and the adapter blocks.
+GRAPHQL_PATH = "/graphql"
+_ACTOR = "__typename login ... on Bot { databaseId } ... on User { databaseId }"
+_EDITABLE = ("totalCount pageInfo { hasNextPage } nodes { databaseId author { %s } "
+             "lastEditedAt editor { %s } userContentEdits(first: 100) { totalCount "
+             "pageInfo { hasNextPage } nodes { editor { %s } } } }") % (_ACTOR, _ACTOR, _ACTOR)
+EDIT_PROVENANCE_QUERY = (
+    "query EditProvenance($owner: String!, $name: String!, $number: Int!) { "
+    "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+    "comments(first: 100) { " + _EDITABLE + " } "
+    "reviews(first: 100) { " + _EDITABLE + " } } } }")
+
+
 @dataclass(frozen=True)
 class Reviewer:
     login: str
@@ -90,16 +108,30 @@ class ReadOnlyViolation(RuntimeError):
     """Something tried to send a non-GET request through the adapter."""
 
 
+def _graphql_body_allowed(body):
+    """True only for the fixed query with exactly the typed variables."""
+    if not isinstance(body, dict) or set(body) != {"query", "variables"}:
+        return False
+    if body["query"] is not EDIT_PROVENANCE_QUERY and body["query"] != EDIT_PROVENANCE_QUERY:
+        return False
+    variables = body["variables"]
+    return (isinstance(variables, dict) and set(variables) == {"owner", "name", "number"}
+            and type(variables["owner"]) is str and type(variables["name"]) is str
+            and type(variables["number"]) is int and variables["number"] > 0)
+
+
 class ReadOnlyGitHub:
-    """Wraps a GitHub client and refuses every method except GET."""
+    """Wraps a GitHub client: GET only, plus the one fixed GraphQL query (3.9)."""
 
     def __init__(self, client):
         self._client = client
 
     def request(self, method, path, body=None):
-        if method != "GET" or body is not None:
-            raise ReadOnlyViolation("the GitHub adapter is read-only")
-        return self._client.request("GET", path)
+        if method == "GET" and body is None:
+            return self._client.request("GET", path)
+        if method == "POST" and path == GRAPHQL_PATH and _graphql_body_allowed(body):
+            return self._client.request("POST", GRAPHQL_PATH, body)
+        raise ReadOnlyViolation("the GitHub adapter is read-only")
 
     def call(self, method, path, body=None):
         return self.request(method, path, body)[0]
@@ -137,6 +169,10 @@ def fetch_facts(client, number, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNE
         for sha in prior:
             data = gh.call("GET", f"/repos/{repo}/compare/{sha}...{head}")
             facts["compare"][sha] = (data or {}).get("status")
+    owner_name, _, repo_name = repo.partition("/")
+    facts["edit_provenance"] = gh.call("POST", GRAPHQL_PATH, {
+        "query": EDIT_PROVENANCE_QUERY,
+        "variables": {"owner": owner_name, "name": repo_name, "number": number}})
     facts["pr_recheck"] = gh.call("GET", f"/repos/{repo}/pulls/{number}")
     return facts
 
@@ -172,14 +208,82 @@ def reviewed_history(facts, reviewer):
             continue
         if not isinstance(body, str) or RECEIPT_MARKER not in body:
             continue
-        match, when = REVIEWED_COMMIT.search(body), _time(c.get("created_at"))
-        if not match or not when:
-            return None, "reviewer receipt has no reviewed commit or time"
-        matches = [s for s in known if s.startswith(match.group(1))]
+        bindings, when = REVIEWED_COMMIT.findall(body), _time(c.get("created_at"))
+        if len(bindings) != 1 or not when:
+            return None, "reviewer receipt does not have exactly one reviewed commit and a time"
+        matches = [s for s in known if s.startswith(bindings[0])]
         if len(matches) != 1:
             return None, "reviewer receipt names an unknown or ambiguous commit"
         history.append((when, matches[0]))
     return sorted(history), ""
+
+
+def _no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key in reviewer state")
+        result[key] = value
+    return result
+
+
+def _actor_is_reviewer(actor, reviewer):
+    """GraphQL actor equals the pinned reviewer (Bot type, database id, login)."""
+    if not isinstance(actor, dict):
+        return False
+    login = actor.get("login")
+    bare = reviewer.login[:-len("[bot]")] if reviewer.login.endswith("[bot]") else reviewer.login
+    return (actor.get("__typename") == reviewer.type and actor.get("databaseId") == reviewer.id
+            and login in (reviewer.login, bare))
+
+
+def _connection(conn):
+    """Nodes of a complete GraphQL connection, or None if not provably complete."""
+    if not isinstance(conn, dict):
+        return None
+    nodes, page, total = conn.get("nodes"), conn.get("pageInfo"), conn.get("totalCount")
+    if (not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes)
+            or not isinstance(page, dict) or page.get("hasNextPage") is not False
+            or type(total) is not int or total != len(nodes)):
+        return None
+    return nodes
+
+
+def _edit_provenance_problem(f, reviewer):
+    """Criterion 3.10: every reviewer comment/review is unedited or edited only
+    by the reviewer, shown by a complete edit history. '' if satisfied."""
+    data = f.get("edit_provenance")
+    if not isinstance(data, dict) or data.get("errors") is not None:
+        return "edit provenance could not be read"
+    pull = pilot_status._get(data, "data", "repository", "pullRequest")
+    if not isinstance(pull, dict):
+        return "edit provenance could not be read"
+    records = {}
+    for kind in ("comments", "reviews"):
+        nodes = _connection(pull.get(kind))
+        if nodes is None:
+            return f"edit provenance of {kind} is incomplete"
+        for node in nodes:
+            records[(kind, node.get("databaseId"))] = node
+    evidence = [("comments", c) for c in f.get("comments") or []] + \
+               [("reviews", r) for r in f.get("reviews") or []]
+    for kind, item in evidence:
+        if not _is_reviewer(item.get("user"), reviewer):
+            continue
+        node = records.get((kind, item.get("id")))
+        if node is None or not _actor_is_reviewer(node.get("author"), reviewer):
+            return "reviewer evidence has no matching provenance record"
+        edits = _connection(node.get("userContentEdits"))
+        if edits is None:
+            return "reviewer evidence has an incomplete edit history"
+        edited = node.get("lastEditedAt") is not None
+        if edited and not _actor_is_reviewer(node.get("editor"), reviewer):
+            return "reviewer evidence was edited by another or unknown identity"
+        if not edited and (node.get("editor") is not None or edits):
+            return "reviewer evidence has inconsistent edit provenance"
+        if any(not _actor_is_reviewer(e.get("editor"), reviewer) for e in edits):
+            return "reviewer evidence was edited by another or unknown identity"
+    return ""
 
 
 def _review_state(facts, reviewer):
@@ -188,18 +292,17 @@ def _review_state(facts, reviewer):
     for c in facts.get("comments") or []:
         if not isinstance(c, dict) or not _is_reviewer(c.get("user"), reviewer):
             continue
-        match = STATE_MARKER.search(c.get("body") or "")
-        if match:
-            found.append((c, match.group(1)))
+        for raw in STATE_MARKER.findall(c.get("body") or ""):
+            found.append((c, raw))          # every marker, not one per comment
     if not found:
         return None, None, ""
     if len(found) != 1:
-        return None, None, "more than one reviewer state comment"
+        return None, None, "more than one reviewer state marker"
     comment, raw = found[0]
     try:
-        state = json.loads(raw)
+        state = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except ValueError:
-        return None, None, "reviewer state is not valid JSON"
+        return None, None, "reviewer state is not valid JSON or has duplicate keys"
     code = state.get("code_review") if isinstance(state, dict) else None
     if not isinstance(code, dict):
         return None, None, "reviewer state has no code review"
@@ -212,8 +315,8 @@ def _is_no_findings_receipt(comment, reviewer, head):
     body = comment.get("body")
     if not isinstance(body, str) or RECEIPT_MARKER not in body or NO_FINDINGS not in body:
         return False
-    match = REVIEWED_COMMIT.search(body)
-    return bool(match) and head.startswith(match.group(1))
+    bindings = REVIEWED_COMMIT.findall(body)
+    return len(bindings) == 1 and head.startswith(bindings[0])
 
 
 def _head_seen_at(facts, repo, pr):
@@ -351,6 +454,11 @@ def _evaluate(f, repo, owner, reviewer, implementer):
         if reviewer.login in logins:
             return blocked("a pull request commit is attributed to the reviewer")
 
+    # Edit provenance of reviewer evidence (3.9, 3.10).
+    problem = _edit_provenance_problem(f, reviewer)
+    if problem:
+        return blocked(problem)
+
     if base == pilot_status.WAITING:
         return Decision(WAITING, tuple(reasons), head)
     if base == pilot_status.NEEDS_REVISION:
@@ -447,6 +555,8 @@ class ActionLedger:
         try:
             self._pending = self._subdir("pending")
             self._acked = self._subdir("acked")
+            # Make the subdirectory entries durable before anything is issued.
+            os.fsync(self._root)
         except BaseException:
             os.close(self._root)
             raise
