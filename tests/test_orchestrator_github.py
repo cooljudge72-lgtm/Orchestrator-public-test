@@ -23,7 +23,12 @@ TASK = {"task_id": "T-003", "agent": "claude", "branch": "pilot/T-003",
                           "tests/test_orchestrator_state.py", "orchestrator/cycle.py",
                           "tests/test_orchestrator_cycle.py", "orchestrator/github_adapter.py",
                           "tests/test_orchestrator_github.py"],
-        "max_revision_rounds": 2}
+        "max_revision_rounds": 2,
+        # T-004 Stage 1 fixture extension (criterion 1.7): the real T-003 stages.
+        "stages": {"1": ["orchestrator/__init__.py", "orchestrator/state.py",
+                         "tests/test_orchestrator_state.py"],
+                   "2": ["orchestrator/cycle.py", "tests/test_orchestrator_cycle.py"],
+                   "3": ["orchestrator/github_adapter.py", "tests/test_orchestrator_github.py"]}}
 META = {"task_id": "T-003", "agent": "claude", "repo": REPO, "actor": OWNER,
         "triggering_actor": OWNER, "workflow": ".github/workflows/claim-task.yml",
         "ref": "refs/heads/main", "sha": MAIN_SHA, "run_id": "555", "run_attempt": "1"}
@@ -71,11 +76,26 @@ def review(commit=HEAD, submitted="2026-11-28T10:08:00Z", user=BOT, rid=601):
             "submitted_at": submitted, "body": "### Codex Review"}
 
 
+def declaration(body="ORCHESTRATOR-STAGE T-003 3", cid=510, user=None, app=None,
+                created="2026-11-28T10:03:00Z", updated=None):
+    """Owner stage declaration (T-004 criterion 1.1), posted directly and unedited."""
+    return {"id": cid, "user": dict(user or {"login": OWNER, "type": "User"}),
+            "performed_via_github_app": app, "created_at": created,
+            "updated_at": updated or created, "body": body}
+
+
 def make(**over):
     owner_trigger = {"id": 500, "user": {"login": OWNER, "type": "User"},
                      "created_at": "2026-11-28T10:04:00Z", "updated_at": "2026-11-28T10:04:00Z",
                      "body": "@codex review"}
     comments = over.pop("comments", [owner_trigger, state_comment(), receipt()])
+    # T-004 fixture extension (criterion 1.7): a valid stage declaration is
+    # appended (so existing positions are unchanged) unless one is present or
+    # ``stage_declaration=None`` asks for none.
+    decl = over.pop("stage_declaration", declaration())
+    if (decl is not None and isinstance(comments, list)
+            and not any(isinstance(c, dict) and c.get("id") == decl["id"] for c in comments)):
+        comments = list(comments) + [decl]
     pr = {"number": NUMBER, "state": "open", "merged": False, "created_at": "2026-11-28T10:00:00Z",
           "changed_files": 2, "comments": len(comments), "commits": 1, "labels": [],
           "user": {"login": IMPL},
@@ -1158,3 +1178,186 @@ class DurablePendingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# -- T-004 Stage 1: stage-scope gate (G-1) and task parameter --------------
+
+T004 = json.load(open(os.path.join(os.path.dirname(__file__), "..", "tasks", "T-004.json")))
+
+
+def make_task(task_id="T-004", stage=1, task=None, files=None):
+    """A consistent synthetic snapshot for another task (default: the real
+    T-004 manifest, Stage 1 files)."""
+    task = copy.deepcopy(task or T004)
+    task["task_id"], task["branch"] = task_id, f"pilot/{task_id}"
+    files = files or [{"filename": p, "status": "added"} for p in task["stages"][str(stage)][:2]]
+    f = make(stage_declaration=declaration(f"ORCHESTRATOR-STAGE {task_id} {stage}"), files=files)
+    f["task"] = task
+    for snapshot in ("pr", "pr_recheck"):
+        f[snapshot]["head"]["ref"] = task["branch"]
+        f[snapshot]["changed_files"] = len(files)
+    f["claim_ref"]["ref"] = f"refs/lockcheck/task-{task_id}"
+    f["claim_tag"]["tag"] = f"claim-{task_id}"
+    f["claim_tag"]["message"] = json.dumps(dict(META, task_id=task_id)) + "\n"
+    f["claim_run"]["display_title"] = f"claim-task {task_id}"
+    for run in f["ci_runs"] + f["branch_ci_runs"]:
+        run["head_branch"] = task["branch"]
+    return f
+
+
+class StageScopeGateTests(unittest.TestCase):
+    """T-004 criteria 1.1-1.5 through the adapter."""
+
+    def assertBlockedByStage(self, f, contains="", **kw):
+        d = ga.evaluate(f, **kw)
+        self.assertEqual(d.status, ga.BLOCKED, d.reasons)
+        self.assertTrue(d.reasons[0].startswith("stage scope: "), d.reasons)
+        self.assertIn(contains, d.reasons[0])
+        self.assertEqual(d.actions, ())
+        return d
+
+    def test_valid_declaration_passes(self):
+        self.assertEqual(status(make()), ga.READY)
+
+    def test_missing_declaration_blocks(self):
+        self.assertBlockedByStage(make(stage_declaration=None), "no owner stage declaration")
+
+    def test_declared_stage_must_cover_the_changed_paths(self):
+        f = make(stage_declaration=declaration("ORCHESTRATOR-STAGE T-003 2"))
+        self.assertBlockedByStage(f, "outside stages 1..2: orchestrator/github_adapter.py")
+
+    def test_lowered_declaration_blocks(self):
+        f = make(stage_declaration=None,
+                 comments=make()["comments"][:-1]
+                 + [declaration(cid=510), declaration("ORCHESTRATOR-STAGE T-003 1", cid=520)])
+        self.assertBlockedByStage(f, "lowers")
+
+    def test_deleting_the_newest_declaration_only_tightens(self):
+        both = make()["comments"][:-1] + [declaration("ORCHESTRATOR-STAGE T-003 2", cid=505),
+                                         declaration(cid=510)]
+        self.assertEqual(status(make(stage_declaration=None, comments=both)), ga.READY)
+        self.assertBlockedByStage(make(stage_declaration=None, comments=both[:-1]),
+                                  "outside stages 1..2")
+
+    def test_invalid_declarations_block(self):
+        cases = {
+            "app-posted": declaration(app={"id": 1, "slug": "claude"}),
+            "edited": declaration(updated="2026-11-28T10:30:00Z"),
+            "wrong task": declaration("ORCHESTRATOR-STAGE T-004 3"),
+            "unknown stage": declaration("ORCHESTRATOR-STAGE T-003 4"),
+            "malformed": declaration("ORCHESTRATOR-STAGE T-003 3 thanks"),
+        }
+        for name, decl in cases.items():
+            with self.subTest(case=name):
+                self.assertBlockedByStage(make(stage_declaration=decl))
+
+    def test_non_owner_declaration_does_not_count(self):
+        impl = declaration(user={"login": IMPL, "type": "User"})
+        self.assertBlockedByStage(make(stage_declaration=impl), "no owner stage declaration")
+
+    def test_declaration_deleted_or_edited_between_reads_blocks(self):
+        f = make()
+        graph_pull(f)["comments"]["nodes"] = [n for n in graph_pull(f)["comments"]["nodes"]
+                                              if n["databaseId"] != 510]
+        graph_pull(f)["comments"]["totalCount"] -= 1
+        self.assertBlockedByStage(f, "provenance record")
+        f = make()
+        rec = next(n for n in graph_pull(f)["comments"]["nodes"] if n["databaseId"] == 510)
+        rec["lastEditedAt"] = "2026-11-28T10:30:00Z"
+        self.assertBlockedByStage(f, "edit history")
+
+    def test_incomplete_comment_provenance_blocks(self):
+        for change in (lambda f: graph_pull(f)["comments"]["pageInfo"].update(hasNextPage=True),
+                       lambda f: f.update(edit_provenance={"errors": [{"message": "x"}]})):
+            f = make()
+            change(f)
+            d = ga.evaluate(f)
+            self.assertEqual(d.status, ga.BLOCKED)
+            self.assertEqual(d.reasons[0], "edit provenance of comments is incomplete")
+
+    def test_manifest_defects_block(self):
+        for change in (lambda t: t.pop("stages"),
+                       lambda t: t["stages"].pop("2"),
+                       lambda t: t["stages"]["3"].append("orchestrator/state.py")):
+            f = make()
+            change(f["task"])
+            self.assertBlockedByStage(f)
+
+    def test_gate_precedes_reviewer_evidence_and_waiting(self):
+        bad = declaration("ORCHESTRATOR-STAGE T-003 2")
+        # Reviewer findings would request a fix: the gate blocks first, no action.
+        fix = dict(comments=[state_comment(findings=True)], reviews=[review()])
+        self.assertEqual(status(make(**fix)), ga.NEEDS_REVISION)
+        self.assertBlockedByStage(make(stage_declaration=bad, **fix))
+        # CI still running would otherwise give WAITING.
+        for decl, expected in ((declaration(), ga.WAITING), (bad, ga.BLOCKED)):
+            f = make(stage_declaration=decl)
+            f["ci_runs"][0]["status"] = "in_progress"
+            self.assertEqual(status(f), expected)
+        # An otherwise READY snapshot gives no notification.
+        self.assertBlockedByStage(make(stage_declaration=bad))
+
+    def test_owner_verdict_is_not_a_declaration(self):
+        verdict = {"id": 530, "user": {"login": OWNER, "type": "User"},
+                   "performed_via_github_app": None, "created_at": "2026-11-28T10:11:00Z",
+                   "updated_at": "2026-11-28T10:11:00Z",
+                   "body": f"CODEX-REVIEW T-003 {HEAD} APPROVED"}
+        f = make(comments=make()["comments"] + [verdict])
+        self.assertEqual(status(f), ga.READY)
+
+
+class TaskParameterTests(unittest.TestCase):
+    """T-004 criterion 1.6: the task is configuration; one task per run."""
+
+    def test_configured_task_is_accepted(self):
+        d = ga.evaluate(make_task(), task_id="T-004")
+        self.assertEqual(d.status, ga.READY, d.reasons)
+
+    def test_real_t004_manifest_enforces_its_stages(self):
+        later = [{"filename": "orchestrator/stage_scope.py", "status": "added"},
+                 {"filename": "orchestrator/provenance.py", "status": "added"}]
+        d = ga.evaluate(make_task(files=later), task_id="T-004")
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("outside stages 1..1: orchestrator/provenance.py", d.reasons[0])
+        self.assertEqual(status(make_task(stage=2, files=later), task_id="T-004"), ga.READY)
+
+    def test_default_task_is_t003(self):
+        d = ga.evaluate(make_task())
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("T-003", d.reasons[0])
+        self.assertEqual(status(make(), task_id="T-003"), ga.READY)
+
+    def test_configuration_must_match_the_snapshot(self):
+        d = ga.evaluate(make(), task_id="T-004")
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("not the T-004 task", d.reasons[0])
+
+    def test_invalid_task_ids_block(self):
+        for task_id in ("T-4", "t-004", "T-0040", "T-004\n", "", None, 4, "pilot/T-004"):
+            with self.subTest(task_id=task_id):
+                d = ga.evaluate(make(), task_id=task_id)
+                self.assertEqual(d.status, ga.BLOCKED)
+                self.assertEqual(d.reasons[0], "configured task id is invalid")
+
+    def test_run_once_passes_the_task_id_to_evaluation(self):
+        gh = GraphFake(make()["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(make()))
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            d, actions = ga.run_once(gh, NUMBER, ledger, task_id="T-004")
+            self.assertEqual(d.status, ga.BLOCKED)
+            self.assertEqual(actions, ())
+            d, actions = ga.run_once(gh, NUMBER, ledger, task_id="T-003")
+            self.assertEqual(d.status, ga.READY, d.reasons)
+            self.assertEqual(len(actions), 1)
+
+    def test_fetched_manifest_without_stages_blocks(self):
+        f = make()
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
+        bare = {k: v for k, v in TASK.items() if k != "stages"}
+        gh.routes[f"/repos/{REPO}/contents/tasks/T-003.json?ref=main"] = {
+            "content": base64.b64encode(json.dumps(bare).encode()).decode()}
+        d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("no stages", d.reasons[0])
