@@ -1,0 +1,41 @@
+{
+  "task_id": "T-004",
+  "title": "Live-activation blockers for the Orchestrator: stage scope, reviewer and ruleset provenance, live read-only test",
+  "agent": "claude",
+  "branch": "pilot/T-004",
+  "allowed_paths": [
+    "orchestrator/stage_scope.py",
+    "tests/test_orchestrator_stage_scope.py",
+    "orchestrator/github_adapter.py",
+    "tests/test_orchestrator_github.py",
+    "orchestrator/provenance.py",
+    "tests/test_orchestrator_provenance.py",
+    "orchestrator/live_check.py",
+    "tests/test_orchestrator_live_check.py",
+    ".github/workflows/orchestrator-live-check.yml",
+    "tests/test_workflows.py",
+    "docs/ORCHESTRATOR_LIVE_TEST.md"
+  ],
+  "stages": {
+    "1": [
+      "orchestrator/stage_scope.py",
+      "tests/test_orchestrator_stage_scope.py",
+      "orchestrator/github_adapter.py",
+      "tests/test_orchestrator_github.py"
+    ],
+    "2": [
+      "orchestrator/provenance.py",
+      "tests/test_orchestrator_provenance.py"
+    ],
+    "3": [
+      "orchestrator/live_check.py",
+      "tests/test_orchestrator_live_check.py",
+      ".github/workflows/orchestrator-live-check.yml",
+      "tests/test_workflows.py"
+    ],
+    "4": [
+      "docs/ORCHESTRATOR_LIVE_TEST.md"
+    ]
+  },
+  "max_revision_rounds": 2
+}
