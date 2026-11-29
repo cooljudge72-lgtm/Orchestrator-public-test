@@ -372,10 +372,11 @@ class FetchAndLedgerTests(unittest.TestCase):
         with self.assertRaises(ga.ReadOnlyViolation):
             ro.request("GET", "/x", body={"a": 1})
 
-    def test_restart_does_not_repeat_notification(self):
+    def test_restart_after_acknowledgement_does_not_repeat_notification(self):
         with tempfile.TemporaryDirectory() as tmp:
             first = ga.ActionLedger(tmp)
             d1, new1 = ga.run_once(self.client(), NUMBER, first)
+            self.assertTrue(first.acknowledge(new1[0].key))   # delivered
             first.close()
             second = ga.ActionLedger(tmp)            # simulated restart
             d2, new2 = ga.run_once(self.client(), NUMBER, second)
@@ -383,23 +384,26 @@ class FetchAndLedgerTests(unittest.TestCase):
             self.assertEqual((d1.status, d2.status), (ga.READY, ga.READY))
             self.assertEqual(len(new1), 1)
             self.assertEqual(new2, ())
-            self.assertEqual(os.listdir(tmp), [new1[0].key])
 
-    def test_concurrent_ledgers_record_once(self):
+    def test_concurrent_ledgers_acknowledge_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = ga.ActionLedger(tmp), ga.ActionLedger(tmp)
             key = "f" * 64
-            self.assertEqual([a.record(key), b.record(key)], [True, False])
+            a.persist_pending(key)
+            b.persist_pending(key)                  # idempotent, no error
+            self.assertEqual([a.acknowledge(key), b.acknowledge(key)], [True, False])
             a.close()
             b.close()
 
     def test_ledger_rejects_bad_keys_and_symlinked_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = ga.ActionLedger(tmp)
-            for key in ("", "../x", "F" * 64, 123):
-                with self.subTest(key=key):
-                    with self.assertRaises(ValueError):
-                        ledger.record(key)
+            for key in ("", "../x", "F" * 64, 123, None, "f" * 63):
+                for method in (ledger.persist_pending, ledger.acknowledge,
+                               ledger.is_acknowledged):
+                    with self.subTest(key=key, method=method.__name__):
+                        with self.assertRaises(ValueError):
+                            method(key)
             ledger.close()
             link = os.path.join(tmp, "link")
             os.symlink(tmp, link)
@@ -415,7 +419,7 @@ class FetchAndLedgerTests(unittest.TestCase):
             ledger.close()
             self.assertEqual(d.status, ga.BLOCKED)
             self.assertEqual(new, ())
-            self.assertEqual(os.listdir(tmp), [])
+            self.assertEqual(os.listdir(os.path.join(tmp, "pending")), [])
 
     def test_blocked_or_waiting_records_nothing(self):
         f = make()
@@ -425,7 +429,7 @@ class FetchAndLedgerTests(unittest.TestCase):
             d, new = ga.run_once(self.client(f), NUMBER, ledger)
             ledger.close()
             self.assertEqual((d.status, new), (ga.WAITING, ()))
-            self.assertEqual(os.listdir(tmp), [])
+            self.assertEqual(os.listdir(os.path.join(tmp, "pending")), [])
 
 
 
@@ -556,6 +560,7 @@ class StableKeyTests(unittest.TestCase):
             gh.routes.update(routes_for(make()))
             ledger = ga.ActionLedger(tmp)
             _, first = ga.run_once(gh, NUMBER, ledger)
+            ledger.acknowledge(first[0].key)           # delivered
             ledger.close()
             more = make(comments=make()["comments"] + [receipt(cid=503, created="2026-11-28T10:20:00Z")])
             gh2 = FakeGitHub(repo=REPO)
@@ -569,6 +574,166 @@ class StableKeyTests(unittest.TestCase):
         f = make()
         k1 = ga.evaluate(f).actions[0].key
         self.assertNotEqual(k1, ga._key(ga.NOTIFY_OWNER_READY, REPO, NUMBER, PRIOR))
+
+
+
+# ---------------------------------------------------------------------------
+# Revision round 2: two-phase ledger, at-least-once delivery (Codex P2).
+# ---------------------------------------------------------------------------
+
+
+class TwoPhaseLedgerTests(unittest.TestCase):
+    def client(self, f=None):
+        gh = FakeGitHub(repo=REPO)
+        gh.routes.update(routes_for(f or make()))
+        return gh
+
+    def test_action_is_pending_before_it_is_issued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            _, actions = ga.run_once(self.client(), NUMBER, ledger)
+            self.assertEqual(len(actions), 1)
+            self.assertIn(actions[0].key, os.listdir(os.path.join(tmp, "pending")))
+            self.assertEqual(ledger.unacknowledged(), [actions[0].key])
+            self.assertFalse(ledger.is_acknowledged(actions[0].key))
+            ledger.close()
+
+    def test_crash_before_delivery_is_retried_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            _, first = ga.run_once(self.client(), NUMBER, ledger)
+            ledger.close()                          # crash: never delivered or acknowledged
+            ledger = ga.ActionLedger(tmp)           # restart
+            _, retry = ga.run_once(self.client(), NUMBER, ledger)
+            self.assertEqual([a.key for a in retry], [a.key for a in first])
+            ledger.acknowledge(retry[0].key)
+            ledger.close()
+            ledger = ga.ActionLedger(tmp)           # restart after delivery
+            _, after = ga.run_once(self.client(), NUMBER, ledger)
+            ledger.close()
+            self.assertEqual(after, ())
+
+    def test_failed_delivery_is_retried(self):
+        delivered = []
+
+        def deliver(action, fail):
+            if fail:
+                raise OSError("synthetic delivery failure")
+            delivered.append(action.key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            for fail in (True, False):
+                _, actions = ga.run_once(self.client(), NUMBER, ledger)
+                self.assertEqual(len(actions), 1)
+                try:
+                    deliver(actions[0], fail)
+                except OSError:
+                    continue                        # not acknowledged
+                ledger.acknowledge(actions[0].key)
+            _, actions = ga.run_once(self.client(), NUMBER, ledger)
+            ledger.close()
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(actions, ())
+
+    def test_fix_request_is_retried_until_acknowledged(self):
+        f = make(comments=[state_comment(findings=True)], reviews=[review()])
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            _, a1 = ga.run_once(self.client(f), NUMBER, ledger)
+            _, a2 = ga.run_once(self.client(f), NUMBER, ledger)
+            self.assertEqual([x.kind for x in a1], [ga.REQUEST_FIX])
+            self.assertEqual([x.key for x in a2], [x.key for x in a1])
+            ledger.acknowledge(a1[0].key)
+            _, a3 = ga.run_once(self.client(f), NUMBER, ledger)
+            ledger.close()
+            self.assertEqual(a3, ())
+
+    def test_acknowledgement_persists_across_restarts_and_repeated_reviews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            _, first = ga.run_once(self.client(), NUMBER, ledger)
+            ledger.acknowledge(first[0].key)
+            ledger.close()
+            more = make(comments=make()["comments"] + [receipt(cid=503, created="2026-11-28T10:20:00Z")])
+            for _ in range(3):
+                ledger = ga.ActionLedger(tmp)
+                _, again = ga.run_once(self.client(more), NUMBER, ledger)
+                self.assertTrue(ledger.is_acknowledged(first[0].key))
+                ledger.close()
+                self.assertEqual(again, ())
+
+    def test_acknowledging_is_idempotent_and_requires_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            key = "e" * 64
+            with self.assertRaises(ValueError):
+                ledger.acknowledge(key)             # never issued
+            ledger.persist_pending(key)
+            self.assertEqual([ledger.acknowledge(key), ledger.acknowledge(key)], [True, False])
+            self.assertEqual(ledger.unacknowledged(), [])
+            ledger.close()
+
+    def test_concurrent_acknowledgements_record_exactly_once(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            key = "d" * 64
+            setup = ga.ActionLedger(tmp)
+            setup.persist_pending(key)
+            setup.close()
+            ledgers = [ga.ActionLedger(tmp) for _ in range(8)]
+            barrier, results = threading.Barrier(len(ledgers)), []
+
+            def worker(ledger):
+                barrier.wait()
+                results.append(ledger.acknowledge(key))
+
+            threads = [threading.Thread(target=worker, args=(l,)) for l in ledgers]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for l in ledgers:
+                l.close()
+            self.assertEqual(sorted(results), [False] * 7 + [True])
+
+    def test_concurrent_runs_issue_the_same_stable_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = ga.ActionLedger(tmp), ga.ActionLedger(tmp)
+            _, x = ga.run_once(self.client(), NUMBER, a)
+            _, y = ga.run_once(self.client(), NUMBER, b)
+            # At-least-once: both may deliver; the receiver deduplicates by key.
+            self.assertEqual([k.key for k in x], [k.key for k in y])
+            self.assertEqual(a.unacknowledged(), [x[0].key])
+            a.close()
+            b.close()
+
+    def test_pending_action_of_an_old_head_is_not_reissued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ga.ActionLedger(tmp)
+            stale = ga._key(ga.NOTIFY_OWNER_READY, REPO, NUMBER, PRIOR)
+            ledger.persist_pending(stale)
+            _, actions = ga.run_once(self.client(), NUMBER, ledger)
+            ledger.close()
+            self.assertNotIn(stale, [a.key for a in actions])
+            self.assertEqual([a.head_sha for a in actions], [HEAD])
+
+    def test_symlinked_ledger_subdirectory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = os.path.join(tmp, "other")
+            os.mkdir(other)
+            root = os.path.join(tmp, "ledger")
+            os.mkdir(root)
+            os.symlink(other, os.path.join(root, "pending"))
+            with self.assertRaises(OSError):
+                ga.ActionLedger(root)
+            self.assertEqual(os.listdir(other), [])
+
+    def test_documentation_states_at_least_once(self):
+        doc = ga.ActionLedger.__doc__
+        self.assertIn("AT-LEAST-ONCE", doc)
+        self.assertIn("never exactly-once", doc)
+        self.assertIn("idempotency key", doc)
 
 
 if __name__ == "__main__":

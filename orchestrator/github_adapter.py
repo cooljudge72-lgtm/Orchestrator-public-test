@@ -14,7 +14,8 @@ reviewer identity, exact head binding with "after the head became current",
 A->B->A protection, the revision cap, the owner approval gate precondition,
 the ``orchestrator-paused`` kill switch (checked on both PR snapshots), the
 single-task boundary (T-003 only), complete head-change history from the PR
-timeline, and a restart-safe action ledger keyed per head.
+timeline, and a restart-safe two-phase action ledger keyed per head
+(at-least-once delivery; receivers deduplicate by action key).
 
 Limits (documented, not hidden): reviewer identity is GitHub's account data
 for the bot (login, id, type), not a cryptographic signature; whether the
@@ -23,7 +24,6 @@ access, so the adapter checks only collaborator permission and commit
 authorship; the ruleset bypass list is not visible to read-only calls.
 """
 
-import errno
 import hashlib
 import json
 import os
@@ -418,43 +418,110 @@ def _evaluate(f, repo, owner, reviewer, implementer):
                             "head; merging needs the owner's approval",), head, (action,))
 
 
-# -- restart-safe action ledger ----------------------------------------------
+# -- restart-safe, two-phase action ledger ----------------------------------
 
 
 class ActionLedger:
-    """Records each action key exactly once, atomically (O_CREAT | O_EXCL).
+    """Two-phase, restart-safe record of actions: pending, then acknowledged.
 
-    Survives restarts and concurrent processes on the same host: a key whose
-    file exists is never handed out again. The directory must already exist
-    and must not be a symlink.
+    Delivery guarantee: AT-LEAST-ONCE, never exactly-once. An action is
+    persisted as *pending* (durably, with fsync) before it is handed to the
+    caller, and is marked *acknowledged* only when the caller reports a
+    successful delivery. Until then every ``run_once`` hands it out again, so
+    a crash, restart or failed delivery leads to a retry. A crash after the
+    delivery but before ``acknowledge`` (or two processes delivering at the
+    same time) can deliver the same action more than once: the receiver MUST
+    treat ``Action.key`` as an idempotency key and ignore repeats.
+
+    Layout: ``<directory>/pending/<key>`` and ``<directory>/acked/<key>``,
+    created with O_CREAT | O_EXCL | O_NOFOLLOW, so concurrent processes on the
+    same host never corrupt or lose a record; acknowledgement is recorded
+    exactly once. The directory must exist and must not be a symlink.
     """
 
+    _KEY = re.compile(r"[0-9a-f]{64}")
+    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
     def __init__(self, directory):
-        self._dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self._root = os.open(directory, self._DIR_FLAGS)
+        try:
+            self._pending = self._subdir("pending")
+            self._acked = self._subdir("acked")
+        except BaseException:
+            os.close(self._root)
+            raise
+
+    def _subdir(self, name):
+        try:
+            os.mkdir(name, 0o700, dir_fd=self._root)
+        except FileExistsError:
+            pass
+        return os.open(name, self._DIR_FLAGS, dir_fd=self._root)
 
     def close(self):
-        os.close(self._dir_fd)
+        for fd in (self._pending, self._acked, self._root):
+            os.close(fd)
 
-    def record(self, key):
-        """True if this call recorded the key first, False if it existed."""
-        if not (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)):
+    def _check(self, key):
+        if not (isinstance(key, str) and self._KEY.fullmatch(key)):
             raise ValueError("invalid action key")
+
+    def _create(self, dir_fd, key):
+        """Durably create ``key`` in ``dir_fd``; False if it already existed."""
         try:
             fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                         dir_fd=self._dir_fd)
-        except OSError as err:
-            if err.errno == errno.EEXIST:
-                return False
-            raise
-        os.close(fd)
+                         dir_fd=dir_fd)
+        except FileExistsError:
+            return False
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(dir_fd)
         return True
+
+    def _exists(self, dir_fd, key):
+        try:
+            os.stat(key, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def persist_pending(self, key):
+        """Phase 1: durably record the action before it is issued (idempotent)."""
+        self._check(key)
+        self._create(self._pending, key)
+
+    def is_acknowledged(self, key):
+        self._check(key)
+        return self._exists(self._acked, key)
+
+    def acknowledge(self, key):
+        """Phase 2: record successful delivery. True the first time, then False.
+
+        Only a pending action can be acknowledged.
+        """
+        self._check(key)
+        if not self._exists(self._pending, key):
+            raise ValueError("action was never issued")
+        return self._create(self._acked, key)
+
+    def unacknowledged(self):
+        """Keys issued but not yet acknowledged (for inspection and recovery)."""
+        return sorted(k for k in os.listdir(self._pending)
+                      if self._KEY.fullmatch(k) and not self._exists(self._acked, k))
 
 
 def run_once(client, number, ledger, **config):
-    """Fetch, evaluate and return (decision, new_actions). Never writes to GitHub.
+    """Fetch, evaluate and return (decision, actions_to_deliver).
 
-    new_actions holds only actions recorded for the first time in ``ledger``;
-    the caller performs them. Any error while reading facts gives BLOCKED.
+    Never writes to GitHub. Every action of the current decision that is not
+    yet acknowledged is persisted as pending and returned, so it is retried
+    after a crash, restart or failed delivery (at-least-once). The caller
+    delivers each action and then calls ``ledger.acknowledge(action.key)``;
+    receivers must deduplicate by ``action.key``. Pending actions of an
+    earlier head or decision are not returned. Any error while reading facts
+    gives BLOCKED and returns nothing.
     """
     try:
         facts = fetch_facts(client, number, **{k: v for k, v in config.items()
@@ -464,4 +531,10 @@ def run_once(client, number, ledger, **config):
     decision = evaluate(facts, **config)
     if decision.status not in (READY, NEEDS_REVISION):
         return decision, ()
-    return decision, tuple(a for a in decision.actions if ledger.record(a.key))
+    deliver = []
+    for action in decision.actions:
+        if ledger.is_acknowledged(action.key):
+            continue
+        ledger.persist_pending(action.key)      # durable before it is issued
+        deliver.append(action)
+    return decision, tuple(deliver)
