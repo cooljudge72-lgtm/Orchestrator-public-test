@@ -119,6 +119,8 @@ def make(**over):
     f.update(over)
     if "edit_provenance" not in over:
         f["edit_provenance"] = provenance_for(f)
+    if "comments_recheck" not in over:   # T-004 fixture extension: second REST read
+        f["comments_recheck"] = copy.deepcopy(f["comments"])
     return f
 
 
@@ -1281,6 +1283,39 @@ class StageScopeGateTests(unittest.TestCase):
         graph_pull(f)["comments"]["nodes"].append(extra)
         graph_pull(f)["comments"]["totalCount"] += 1
         self.assertBlockedByStage(f, "differ between the REST and GraphQL reads")
+
+    def test_owner_comment_edited_in_the_same_second_blocks(self):
+        # PR #19 review 2, the Codex example: REST shows the owner's comment
+        # 500 unedited; GraphQL shows one edit at the same second.
+        f = make()
+        rec = next(n for n in graph_pull(f)["comments"]["nodes"] if n["databaseId"] == 500)
+        rec["lastEditedAt"] = "2026-11-28T10:04:00Z"
+        rec["editor"] = {"__typename": "User", "login": OWNER, "databaseId": 1}
+        rec["userContentEdits"] = {"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                                   "nodes": [{"editor": rec["editor"]}]}
+        self.assertBlockedByStage(f, "owner comment 500 has an edit history the REST read")
+
+    def test_owner_comment_changed_between_the_two_rest_reads_blocks(self):
+        f = make()
+        f["comments_recheck"][0]["body"] = "ORCHESTRATOR-STAGE T-003 1"   # comment 500
+        self.assertBlockedByStage(f, "changed between the two REST reads")
+        f = make()
+        del f["comments_recheck"]
+        self.assertBlockedByStage(f, "second comment read is missing")
+
+    def test_fetch_reads_comments_again_after_graphql(self):
+        f = make()
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
+        d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
+        self.assertEqual(d.status, ga.READY, d.reasons)
+        path = f"/repos/{REPO}/issues/{NUMBER}/comments?per_page=100"
+        reads = [i for i, r in enumerate(gh.requests) if r[0] == "GET" and r[1] == path]
+        graphql = [i for i, r in enumerate(gh.requests) if r[0] == "POST"]
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(len(graphql), 1)
+        self.assertLess(reads[0], graphql[0])
+        self.assertGreater(reads[1], graphql[0])
 
     def test_incomplete_comment_provenance_blocks(self):
         for change in (lambda f: graph_pull(f)["comments"]["pageInfo"].update(hasNextPage=True),

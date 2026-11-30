@@ -50,10 +50,13 @@ def files(*names, **renames):
 _DEFAULT = object()
 
 
-def gate(comments, changed, task=_DEFAULT, records=None, task_id=TASK_ID):
+def gate(comments, changed, task=_DEFAULT, records=None, task_id=TASK_ID, recheck=_DEFAULT):
     task = copy.deepcopy(TASK) if task is _DEFAULT else task
     records = records_for(comments) if records is None else records
-    return ss.stage_scope_problem(task, changed, comments, records, OWNER, task_id)
+    # Second REST read (revision 2): identical unless a test says otherwise.
+    recheck = copy.deepcopy(comments) if recheck is _DEFAULT else recheck
+    return ss.stage_scope_problem(task, changed, comments, records, OWNER, task_id,
+                                  comments_recheck=recheck)
 
 
 class PassingTests(unittest.TestCase):
@@ -246,6 +249,99 @@ class FreshnessTests(unittest.TestCase):
         recs = records_for(self.comments)   # no record for the other user's comment
         self.assertEqual(gate(self.comments + [other], files("a/three.py"), records=recs),
                          (3, ""))
+
+
+class TimestampBoundaryTests(unittest.TestCase):
+    """PR #19 review 2: GitHub times have one-second resolution, so an edit in
+    the same second as the REST read shows an equal, not a later, time."""
+
+    S0, S1, S2 = "2026-11-29T10:00:00Z", "2026-11-29T10:00:01Z", "2026-11-29T10:00:02Z"
+    ONE_EDIT = {"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                "nodes": [{"editor": {"__typename": "User", "login": OWNER}}]}
+
+    def ordinary(self, updated=None):
+        return {"id": 6, "user": {"login": OWNER, "type": "User"},
+                "performed_via_github_app": None, "body": "@codex review",
+                "created_at": self.S0, "updated_at": updated or self.S0}
+
+    def run_gate(self, comment, last=None, editor=None, edits=None, recheck=_DEFAULT):
+        comments = [comment, decl(7, 3)]
+        recs = records_for(comments)
+        recs[0]["lastEditedAt"], recs[0]["editor"] = last, editor
+        if edits is not None:
+            recs[0]["userContentEdits"] = edits
+        return gate(comments, files("a/three.py"), records=recs, recheck=recheck)
+
+    def assertBlocked(self, result, contains):
+        self.assertIsNone(result[0])
+        self.assertIn(contains, result[1])
+
+    def test_unedited_in_rest_with_equal_time_edit_blocks(self):
+        # The Codex example: lastEditedAt equals the REST time, one edit recorded.
+        result = self.run_gate(self.ordinary(), last=self.S0, editor={"login": OWNER},
+                               edits=self.ONE_EDIT)
+        self.assertBlocked(result, "owner comment 6 has an edit history the REST read does not show")
+
+    def test_unedited_in_rest_with_any_edit_evidence_blocks(self):
+        cases = {
+            "equal time only": dict(last=self.S0),
+            "editor only": dict(editor={"login": OWNER}),
+            "history only": dict(edits=self.ONE_EDIT),
+            "incomplete history": dict(edits={"totalCount": 0, "pageInfo": {"hasNextPage": True},
+                                              "nodes": []}),
+            "earlier time": dict(last="2026-11-29T09:59:59Z"),
+        }
+        for name, kw in cases.items():
+            with self.subTest(case=name):
+                self.assertBlocked(self.run_gate(self.ordinary(), **kw), "edit history")
+
+    def test_edited_in_rest_boundaries(self):
+        edited = self.ordinary(updated=self.S1)
+        # Edit one second before or equal to the REST time is the version REST read.
+        for last in (self.S0, self.S1):
+            with self.subTest(last=last):
+                self.assertEqual(self.run_gate(edited, last=last, editor={"login": OWNER},
+                                               edits=self.ONE_EDIT), (3, ""))
+        # One second later is newer than the REST read.
+        self.assertBlocked(self.run_gate(edited, last=self.S2, editor={"login": OWNER},
+                                         edits=self.ONE_EDIT), "newer than the REST read")
+
+    def test_same_second_edit_of_an_edited_comment_is_caught_by_the_second_read(self):
+        edited = self.ordinary(updated=self.S1)
+        later = dict(edited, body="ORCHESTRATOR-STAGE T-009 1")   # same second, new text
+        result = self.run_gate(edited, last=self.S1, editor={"login": OWNER}, edits=self.ONE_EDIT,
+                               recheck=[later, decl(7, 3)])
+        self.assertBlocked(result, "changed between the two REST reads")
+
+    def test_second_read_differences_block(self):
+        base = [self.ordinary(), decl(7, 3)]
+        cases = {
+            "updated time": [dict(base[0], updated_at=self.S1), base[1]],
+            "author type": [dict(base[0], user={"login": OWNER, "type": "Bot"}), base[1]],
+            "app": [dict(base[0], performed_via_github_app={"id": 1}), base[1]],
+            "app key removed": [{k: v for k, v in base[0].items()
+                                 if k != "performed_via_github_app"}, base[1]],
+            "comment only in second read": base + [decl(9, 3)],
+            "comment missing from second read": base[1:],
+        }
+        for name, recheck in cases.items():
+            with self.subTest(case=name):
+                self.assertBlocked(gate(base, files("a/three.py"), recheck=recheck),
+                                   "changed between the two REST reads")
+
+    def test_malformed_second_read_blocks(self):
+        base = [self.ordinary(), decl(7, 3)]
+        for recheck in (None, "x", [1], [decl(7, 3), decl(7, 3)], [decl("7", 3)]):
+            with self.subTest(recheck=recheck):
+                self.assertIsNone(gate(base, files("a/three.py"), recheck=recheck)[0])
+
+    def test_other_users_comments_may_change_between_reads(self):
+        other = {"id": 8, "user": {"login": "someone", "type": "User"}, "body": "hi",
+                 "created_at": self.S0, "updated_at": self.S0}
+        base = [self.ordinary(), decl(7, 3), other]
+        recheck = [self.ordinary(), decl(7, 3), dict(other, body="edited", updated_at=self.S1)]
+        recs = records_for(base[:2])
+        self.assertEqual(gate(base, files("a/three.py"), records=recs, recheck=recheck), (3, ""))
 
 
 class ManifestTests(unittest.TestCase):

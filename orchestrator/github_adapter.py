@@ -183,6 +183,9 @@ def fetch_facts(client, number, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNE
     facts["edit_provenance"] = gh.call("POST", GRAPHQL_PATH, {
         "query": EDIT_PROVENANCE_QUERY,
         "variables": {"owner": owner_name, "name": repo_name, "number": number}})
+    # T-004 Stage 1: the comments again, after the GraphQL read (GET only), so
+    # an edit between the reads is seen even within one second.
+    facts["comments_recheck"] = paginate(gh, f"/repos/{repo}/issues/{number}/comments")
     facts["pr_recheck"] = gh.call("GET", f"/repos/{repo}/pulls/{number}")
     return facts
 
@@ -494,7 +497,8 @@ def _evaluate(f, repo, owner, reviewer, implementer, task_id):
     if records is None:
         return blocked("edit provenance of comments is incomplete")
     _, problem = stage_scope.stage_scope_problem(
-        task, f.get("files"), f.get("comments"), records, owner, task_id)
+        task, f.get("files"), f.get("comments"), records, owner, task_id,
+        comments_recheck=f.get("comments_recheck"))
     if problem:
         return blocked(f"stage scope: {problem}")
 

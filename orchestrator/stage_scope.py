@@ -21,8 +21,14 @@ Rules (all fail closed; any problem blocks):
   read at different moments. Before declarations are picked out, every owner
   comment must have exactly one GraphQL record, no GraphQL edit may be newer
   than the REST version, and the owner's comments must be the same set in
-  both reads. Otherwise an ordinary comment edited into (or a new comment
-  posted as) a declaration between the reads could be missed.
+  both reads. An owner comment that REST shows as never edited must show no
+  edit at all in GraphQL (GitHub times have one-second resolution, so an
+  edit in the same second as the REST read has an equal, not a later,
+  time). The comments are also read through REST a second time, after the
+  GraphQL read, and the owner's comments must be identical in both REST
+  reads; this catches a same-second edit of an already edited comment.
+  Otherwise an ordinary comment edited into (or a new comment posted as) a
+  declaration between the reads could be missed.
 * The manifest's ``stages`` are ``"1"``..``"k"``, each a non-empty list of
   unique paths, pairwise disjoint, whose union is exactly ``allowed_paths``.
 
@@ -115,6 +121,11 @@ def _freshness_problem(comments, records, owner):
                     or not isinstance(updated, str) or not TIMESTAMP.fullmatch(updated)
                     or last > updated):
                 return f"owner comment {cid} has an edit history newer than the REST read"
+        created = c.get("created_at")
+        rest_unedited = (isinstance(created, str) and TIMESTAMP.fullmatch(created) is not None
+                         and created == c.get("updated_at"))
+        if rest_unedited and not _unedited_record(found[0]):
+            return f"owner comment {cid} has an edit history the REST read does not show"
     if len(set(rest_ids)) != len(rest_ids):
         return "owner comments have duplicate ids"
     graph_ids = {cid for cid, nodes in records.items()
@@ -124,11 +135,42 @@ def _freshness_problem(comments, records, owner):
     return ""
 
 
-def declared_stage(comments, comment_records, owner, task_id, stages):
+def _owner_versions(items, owner):
+    """{id: version} of the owner's comments, or None if malformed."""
+    out = {}
+    for c in items:
+        user = c.get("user")
+        if not isinstance(user, dict) or user.get("login") != owner:
+            continue
+        cid = c.get("id")
+        if type(cid) is not int or cid in out:
+            return None
+        app = c.get("performed_via_github_app")
+        out[cid] = (c.get("body"), c.get("created_at"), c.get("updated_at"), user.get("type"),
+                    "performed_via_github_app" in c, repr(app))
+    return out
+
+
+def _recheck_problem(comments, comments_recheck, owner):
+    """'' if the owner's comments are identical in both REST reads."""
+    if (not isinstance(comments_recheck, list)
+            or not all(isinstance(c, dict) for c in comments_recheck)):
+        return "the second comment read is missing or malformed"
+    first, second = _owner_versions(comments, owner), _owner_versions(comments_recheck, owner)
+    if first is None or second is None:
+        return "owner comments have invalid or duplicate ids"
+    if first != second:
+        return "owner comments changed between the two REST reads"
+    return ""
+
+
+def declared_stage(comments, comment_records, owner, task_id, stages, *, comments_recheck):
     """(stage, problem) from the owner's stage declarations.
 
     ``comments``: the complete REST comment list. ``comment_records``: the
     complete GraphQL edit records of the PR's comments (by ``databaseId``).
+    ``comments_recheck``: the complete REST comment list read again after
+    the GraphQL read.
     """
     if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
         return None, "comment list is malformed"
@@ -137,7 +179,8 @@ def declared_stage(comments, comment_records, owner, task_id, stages):
     records = {}
     for node in comment_records:
         records.setdefault(node.get("databaseId"), []).append(node)
-    problem = _freshness_problem(comments, records, owner)
+    problem = (_freshness_problem(comments, records, owner)
+               or _recheck_problem(comments, comments_recheck, owner))
     if problem:
         return None, problem
     declarations = []
@@ -211,12 +254,14 @@ def path_problem(files, stages, stage):
     return ""
 
 
-def stage_scope_problem(task, files, comments, comment_records, owner, task_id):
+def stage_scope_problem(task, files, comments, comment_records, owner, task_id, *,
+                        comments_recheck):
     """(stage, problem) for one PR snapshot; problem is '' when the gate passes."""
     stages, problem = manifest_stages(task)
     if problem:
         return None, problem
-    stage, problem = declared_stage(comments, comment_records, owner, task_id, stages)
+    stage, problem = declared_stage(comments, comment_records, owner, task_id, stages,
+                                    comments_recheck=comments_recheck)
     if problem:
         return None, problem
     problem = path_problem(files, stages, stage)
