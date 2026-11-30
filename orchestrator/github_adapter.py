@@ -25,6 +25,14 @@ T-004 Stage 1 (blocker G-1): the task is a parameter (``task_id``, default
 ``ORCHESTRATOR-STAGE`` declarations must be valid and never decrease, and the
 changed paths must lie in stages 1..N with at least one in stage N.
 
+T-004 Stage 2 (blockers R-1, R-2), from ``orchestrator.provenance``: every
+push to the PR branch must be the pinned implementer's (complete activity
+history, unbroken chain, newest state is the head), and the pinned ``main``
+ruleset must be unchanged (id, ``updated_at``), active, not bypassable by
+the reading identity, and the source of the pull-request and status-check
+rules. Whether the reviewer's App could push is still not readable; a push
+by it, or by anyone but the implementer, blocks.
+
 Limits (documented, not hidden): reviewer identity is GitHub's account data
 for the bot (login, id, type), not a cryptographic signature; whether the
 reviewer's GitHub App installation could push cannot be read with read-only
@@ -42,7 +50,7 @@ from dataclasses import dataclass
 
 from lockcheck import pilot_status
 from lockcheck.github_api import paginate
-from orchestrator import stage_scope
+from orchestrator import provenance, stage_scope
 
 PUBLIC_REPOSITORY = "cooljudge72-lgtm/Orchestrator-public-test"
 TASK_ID = "T-003"                       # default task (T-004 criterion 1.6)
@@ -54,7 +62,8 @@ TASK_PATTERN = re.compile(r"T-\d{3}")
 HEAD_REWRITE_EVENTS = frozenset({"head_ref_force_pushed", "head_ref_deleted",
                                  "head_ref_restored", "reopened"})
 REPOSITORY_OWNER = "cooljudge72-lgtm"
-IMPLEMENTER_LOGIN = "forclaudeacc-maker"
+IMPLEMENTER_LOGIN = provenance.IMPLEMENTER_LOGIN
+IMPLEMENTER_ID = provenance.IMPLEMENTER_ID
 PAUSE_LABEL = "orchestrator-paused"
 MAX_PRIOR_HEADS = 10
 
@@ -162,6 +171,10 @@ def fetch_facts(client, number, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNE
     facts["branch_ci_runs"] = paginate(
         gh, f"/repos/{repo}/actions/workflows/tests.yml/runs?event=pull_request&branch={branch}",
         key="workflow_runs")
+    # T-004 Stage 2: who pushed to the branch, and the pinned main ruleset.
+    head_ref = pilot_status._get(facts.get("pr"), "head", "ref") or ""
+    facts["branch_activity"] = paginate(gh, provenance.activity_path(repo, head_ref))
+    facts["ruleset"] = gh.call("GET", f"/repos/{repo}/rulesets/{provenance.RULESET_ID}")
     try:
         perm = gh.call("GET", f"/repos/{repo}/collaborators/{reviewer.login}/permission")
         facts["reviewer_permission"] = (perm or {}).get("permission")
@@ -431,10 +444,11 @@ def _key(*parts):
 
 
 def evaluate(facts, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNER,
-             reviewer=CODEX_REVIEWER, implementer=IMPLEMENTER_LOGIN, task_id=TASK_ID):
+             reviewer=CODEX_REVIEWER, implementer=IMPLEMENTER_LOGIN, task_id=TASK_ID,
+             implementer_id=IMPLEMENTER_ID):
     """Pure, fail-closed decision for one PR snapshot of task ``task_id``."""
     try:
-        return _evaluate(facts, repo, owner, reviewer, implementer, task_id)
+        return _evaluate(facts, repo, owner, reviewer, implementer, task_id, implementer_id)
     except Exception as exc:  # malformed facts never raise past this point
         return Decision(BLOCKED, (f"malformed facts: {type(exc).__name__}",))
 
@@ -448,7 +462,7 @@ def _comment_records(f):
     return _connection(pull.get("comments")) if isinstance(pull, dict) else None
 
 
-def _evaluate(f, repo, owner, reviewer, implementer, task_id):
+def _evaluate(f, repo, owner, reviewer, implementer, task_id, implementer_id):
     def blocked(reason):
         return Decision(BLOCKED, (reason,), head)
 
@@ -490,6 +504,10 @@ def _evaluate(f, repo, owner, reviewer, implementer, task_id):
     problem = _approval_gate(f.get("rules"))
     if problem:
         return blocked(problem)
+    # Ruleset pin (T-004 R-2).
+    problem = provenance.ruleset_problem(f.get("ruleset"), f.get("rules"))
+    if problem:
+        return blocked(f"ruleset: {problem}")
 
     # Stage scope (T-004 G-1): on the same snapshot, after the file and
     # comment lists were proven complete above, before any reviewer evidence.
@@ -515,6 +533,14 @@ def _evaluate(f, repo, owner, reviewer, implementer, task_id):
         logins = {pilot_status._get(c, "author", "login"), pilot_status._get(c, "committer", "login")}
         if reviewer.login in logins:
             return blocked("a pull request commit is attributed to the reviewer")
+
+    # Push provenance (T-004 R-1, 2.2): only the implementer ever pushed to
+    # the branch, the history is complete, and it ends at the head. Even if
+    # the reviewer's App can write, nothing it pushed reaches an accepted head.
+    problem = provenance.push_problem(f.get("branch_activity"), branch, head,
+                                      implementer, implementer_id)
+    if problem:
+        return blocked(f"push provenance: {problem}")
 
     # Edit provenance of reviewer evidence (3.9, 3.10).
     problem = _edit_provenance_problem(f, reviewer)

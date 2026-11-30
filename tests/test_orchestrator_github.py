@@ -53,6 +53,20 @@ RULES = [{"type": "deletion"}, {"type": "non_fast_forward"},
                                                  "require_last_push_approval": True}},
          {"type": "required_status_checks", "parameters": {"required_status_checks": [
              {"context": "unittest", "integration_id": 15368}]}}]
+# T-004 Stage 2 fixture extension (criterion 1.7): every rule names the pinned
+# ruleset, and the ruleset itself as a read-only identity sees it.
+for _rule in RULES:
+    _rule["ruleset_id"] = 27709028
+RULESET = {"id": 27709028, "name": "Protect main", "target": "branch", "enforcement": "active",
+           "updated_at": "2026-11-20T21:39:01.188Z", "current_user_can_bypass": "never"}
+IMPL_USER = {"login": "forclaudeacc-maker", "id": 359213492, "type": "User"}
+
+
+def branch_activity(branch, head):
+    """A complete push history: the implementer created ``branch`` at ``head``."""
+    return [{"id": 9001, "activity_type": "branch_creation", "ref": f"refs/heads/{branch}",
+             "before": "0" * 40, "after": head, "timestamp": "2026-11-28T09:59:00Z",
+             "actor": dict(IMPL_USER)}]
 
 
 def state_comment(commit=HEAD, findings=False, unresolved=None, status="completed",
@@ -121,6 +135,10 @@ def make(**over):
         f["edit_provenance"] = provenance_for(f)
     if "comments_recheck" not in over:   # T-004 fixture extension: second REST read
         f["comments_recheck"] = copy.deepcopy(f["comments"])
+    if "ruleset" not in over:            # T-004 Stage 2 fixture extension
+        f["ruleset"] = copy.deepcopy(RULESET)
+    if "branch_activity" not in over:
+        f["branch_activity"] = branch_activity(pr["head"]["ref"], pr["head"]["sha"])
     return f
 
 
@@ -439,6 +457,10 @@ def routes_for(f):
         f"/repos/{REPO}/issues/{NUMBER}/timeline?per_page=100": f["pr_timeline"],
         f"/repos/{REPO}/actions/workflows/tests.yml/runs?event=pull_request&branch=pilot%2FT-003&per_page=100":
             {"workflow_runs": f["branch_ci_runs"], "total_count": len(f["branch_ci_runs"])},
+        # T-004 Stage 2 fixture extension: read-only routes.
+        f"/repos/{REPO}/activity?ref=refs%2Fheads%2Fpilot%2FT-003&direction=desc&per_page=100":
+            f["branch_activity"],
+        f"/repos/{REPO}/rulesets/27709028": f["ruleset"],
     }
     return r
 
@@ -1204,6 +1226,7 @@ def make_task(task_id="T-004", stage=1, task=None, files=None):
     f["claim_run"]["display_title"] = f"claim-task {task_id}"
     for run in f["ci_runs"] + f["branch_ci_runs"]:
         run["head_branch"] = task["branch"]
+    f["branch_activity"] = branch_activity(task["branch"], HEAD)   # Stage 2 extension
     return f
 
 
@@ -1412,3 +1435,138 @@ class TaskParameterTests(unittest.TestCase):
         d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
         self.assertEqual(d.status, ga.BLOCKED)
         self.assertIn("no stages", d.reasons[0])
+
+
+# -- T-004 Stage 2: push provenance (R-1) and ruleset pin (R-2) -------------
+
+class PushProvenanceGateTests(unittest.TestCase):
+    """T-004 criteria 2.1 and 2.2 through the adapter."""
+
+    def assertBlockedBy(self, f, prefix, contains=""):
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.BLOCKED, d.reasons)
+        self.assertTrue(d.reasons[0].startswith(prefix), d.reasons)
+        self.assertIn(contains, d.reasons[0])
+        self.assertEqual(d.actions, ())
+
+    def test_implementer_history_passes(self):
+        f = make()
+        f["branch_activity"] = [
+            {"id": 9003, "activity_type": "push", "ref": "refs/heads/pilot/T-003", "before": PRIOR,
+             "after": HEAD, "timestamp": "2026-11-28T10:00:30Z", "actor": dict(IMPL_USER)},
+            {"id": 9001, "activity_type": "branch_creation", "ref": "refs/heads/pilot/T-003",
+             "before": "0" * 40, "after": PRIOR, "timestamp": "2026-11-28T09:59:00Z",
+             "actor": dict(IMPL_USER)}]
+        self.assertEqual(status(f), ga.READY)
+
+    def test_push_by_the_reviewer_or_owner_blocks(self):
+        for actor in (dict(BOT), {"login": OWNER, "id": 345892891, "type": "User"}):
+            with self.subTest(actor=actor["login"]):
+                f = make()
+                f["branch_activity"][0]["actor"] = actor
+                self.assertBlockedBy(f, "push provenance: ", "pinned implementer")
+
+    def test_force_push_or_missing_history_blocks(self):
+        f = make()
+        f["branch_activity"][0]["activity_type"] = "force_push"
+        self.assertBlockedBy(f, "push provenance: ", "force_push")
+        self.assertBlockedBy(make(branch_activity=[]), "push provenance: ", "missing")
+
+    def test_history_must_end_at_the_head(self):
+        f = make()
+        f["branch_activity"][0]["after"] = OTHER
+        self.assertBlockedBy(f, "push provenance: ", "not the pull request head")
+
+    def test_push_check_precedes_verdicts_and_waiting(self):
+        bad = branch_activity("pilot/T-003", OTHER)
+        fix = dict(comments=[state_comment(findings=True)], reviews=[review()])
+        self.assertEqual(status(make(**fix)), ga.NEEDS_REVISION)
+        self.assertBlockedBy(make(branch_activity=bad, **fix), "push provenance: ")
+        f = make(branch_activity=bad)
+        f["ci_runs"][0]["status"] = "in_progress"
+        self.assertBlockedBy(f, "push provenance: ")
+
+    def test_reviewer_identity_checks_still_come_first(self):
+        d = ga.evaluate(make(), implementer=BOT["login"])
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("reviewer identity equals", d.reasons[0])
+
+
+class RulesetPinGateTests(unittest.TestCase):
+    """T-004 criterion 2.4 through the adapter."""
+
+    def assertBlockedByRuleset(self, f, contains):
+        d = ga.evaluate(f)
+        self.assertEqual(d.status, ga.BLOCKED, d.reasons)
+        self.assertTrue(d.reasons[0].startswith("ruleset: "), d.reasons)
+        self.assertIn(contains, d.reasons[0])
+        self.assertEqual(d.actions, ())
+
+    def test_changed_or_bypassable_ruleset_blocks(self):
+        cases = {
+            "updated_at": ("updated_at", "2026-12-01T00:00:00.000Z", "changed since"),
+            "bypass": ("current_user_can_bypass", "always", "can bypass"),
+            "inactive": ("enforcement", "evaluate", "not active"),
+            "bypass actors": ("bypass_actors", [{"actor_id": 1}], "bypass actors"),
+        }
+        for name, (key, value, contains) in cases.items():
+            with self.subTest(case=name):
+                f = make()
+                f["ruleset"][key] = value
+                self.assertBlockedByRuleset(f, contains)
+
+    def test_rules_from_another_ruleset_block(self):
+        f = make()
+        for rule in f["rules"]:
+            if rule["type"] == "pull_request":
+                rule["ruleset_id"] = 1
+        self.assertBlockedByRuleset(f, "pull_request rule for main")
+
+    def test_unreadable_ruleset_blocks(self):
+        self.assertBlockedByRuleset(make(ruleset=None), "could not be read")
+
+    def test_ruleset_check_precedes_verdicts(self):
+        fix = dict(comments=[state_comment(findings=True)], reviews=[review()])
+        f = make(**fix)
+        f["ruleset"]["updated_at"] = "2026-12-01T00:00:00.000Z"
+        self.assertBlockedByRuleset(f, "changed since")
+
+
+class Stage2FetchTests(unittest.TestCase):
+    def client(self, f):
+        gh = GraphFake(f["edit_provenance"], repo=REPO)
+        gh.routes.update(routes_for(f))
+        return gh
+
+    def test_fetch_reads_activity_and_ruleset_with_get_only(self):
+        f = make()
+        gh = self.client(f)
+        d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
+        self.assertEqual(d.status, ga.READY, d.reasons)
+        gets = [r[1] for r in gh.requests if r[0] == "GET"]
+        self.assertIn(f"/repos/{REPO}/rulesets/27709028", gets)
+        self.assertIn(f"/repos/{REPO}/activity?ref=refs%2Fheads%2Fpilot%2FT-003&direction=desc"
+                      "&per_page=100", gets)
+        self.assertEqual([r for r in gh.requests if r[0] not in ("GET", "POST")], [])
+
+    def test_fetched_changed_ruleset_blocks(self):
+        f = make()
+        gh = self.client(f)
+        gh.routes[f"/repos/{REPO}/rulesets/27709028"] = dict(
+            RULESET, updated_at="2026-12-01T00:00:00.000Z")
+        d = ga.evaluate(ga.fetch_facts(gh, NUMBER))
+        self.assertEqual(d.status, ga.BLOCKED)
+        self.assertIn("changed since", d.reasons[0])
+
+    def test_unreadable_activity_or_ruleset_blocks_run_once(self):
+        for path in (f"/repos/{REPO}/activity?ref=refs%2Fheads%2Fpilot%2FT-003&direction=desc"
+                     "&per_page=100", f"/repos/{REPO}/rulesets/27709028"):
+            with self.subTest(path=path):
+                f = make()
+                gh = self.client(f)
+                gh.routes[path] = http_error(403, "Forbidden")
+                with tempfile.TemporaryDirectory() as tmp:
+                    d, actions = ga.run_once(gh, NUMBER, ga.ActionLedger(tmp))
+                self.assertEqual(d.status, ga.BLOCKED)
+                self.assertIn("facts could not be read", d.reasons[0])
+                self.assertEqual(actions, ())
