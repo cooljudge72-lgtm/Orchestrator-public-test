@@ -18,6 +18,13 @@ single-task boundary (T-003 only), complete head-change history from the PR
 timeline, and a restart-safe two-phase action ledger keyed per head
 (at-least-once delivery; receivers deduplicate by action key).
 
+T-004 Stage 1 (blocker G-1): the task is a parameter (``task_id``, default
+``T-003``; one task per run), and the stage-scope gate of
+``orchestrator.stage_scope`` runs on the same snapshot after the reused
+``pilot-status`` checks and before any reviewer evidence is read: the owner's
+``ORCHESTRATOR-STAGE`` declarations must be valid and never decrease, and the
+changed paths must lie in stages 1..N with at least one in stage N.
+
 Limits (documented, not hidden): reviewer identity is GitHub's account data
 for the bot (login, id, type), not a cryptographic signature; whether the
 reviewer's GitHub App installation could push cannot be read with read-only
@@ -35,11 +42,13 @@ from dataclasses import dataclass
 
 from lockcheck import pilot_status
 from lockcheck.github_api import paginate
+from orchestrator import stage_scope
 
 PUBLIC_REPOSITORY = "cooljudge72-lgtm/Orchestrator-public-test"
-TASK_ID = "T-003"
+TASK_ID = "T-003"                       # default task (T-004 criterion 1.6)
 TASK_BRANCH = "pilot/T-003"
 CLAIM_REF = "refs/lockcheck/task-T-003"
+TASK_PATTERN = re.compile(r"T-\d{3}")
 # Timeline events that rewrite or detach the PR head; any of them blocks,
 # because restoring an earlier head (A->B->A) always needs one of them.
 HEAD_REWRITE_EVENTS = frozenset({"head_ref_force_pushed", "head_ref_deleted",
@@ -174,6 +183,9 @@ def fetch_facts(client, number, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNE
     facts["edit_provenance"] = gh.call("POST", GRAPHQL_PATH, {
         "query": EDIT_PROVENANCE_QUERY,
         "variables": {"owner": owner_name, "name": repo_name, "number": number}})
+    # T-004 Stage 1: the comments again, after the GraphQL read (GET only), so
+    # an edit between the reads is seen even within one second.
+    facts["comments_recheck"] = paginate(gh, f"/repos/{repo}/issues/{number}/comments")
     facts["pr_recheck"] = gh.call("GET", f"/repos/{repo}/pulls/{number}")
     return facts
 
@@ -419,15 +431,24 @@ def _key(*parts):
 
 
 def evaluate(facts, *, repo=PUBLIC_REPOSITORY, owner=REPOSITORY_OWNER,
-             reviewer=CODEX_REVIEWER, implementer=IMPLEMENTER_LOGIN):
-    """Pure, fail-closed decision for one PR snapshot."""
+             reviewer=CODEX_REVIEWER, implementer=IMPLEMENTER_LOGIN, task_id=TASK_ID):
+    """Pure, fail-closed decision for one PR snapshot of task ``task_id``."""
     try:
-        return _evaluate(facts, repo, owner, reviewer, implementer)
+        return _evaluate(facts, repo, owner, reviewer, implementer, task_id)
     except Exception as exc:  # malformed facts never raise past this point
         return Decision(BLOCKED, (f"malformed facts: {type(exc).__name__}",))
 
 
-def _evaluate(f, repo, owner, reviewer, implementer):
+def _comment_records(f):
+    """Complete GraphQL edit records of the PR's comments, or None."""
+    data = f.get("edit_provenance")
+    if not isinstance(data, dict) or data.get("errors") is not None:
+        return None
+    pull = pilot_status._get(data, "data", "repository", "pullRequest")
+    return _connection(pull.get("comments")) if isinstance(pull, dict) else None
+
+
+def _evaluate(f, repo, owner, reviewer, implementer, task_id):
     def blocked(reason):
         return Decision(BLOCKED, (reason,), head)
 
@@ -448,13 +469,17 @@ def _evaluate(f, repo, owner, reviewer, implementer):
     if first is None or last is None or first != last:
         return blocked("pull request labels are missing or changed while facts were collected")
 
-    # Single task (3.1): only T-003, its canonical branch and its claim.
+    # Single task (3.1; T-004 1.6): only the configured task, its canonical
+    # branch and its claim.
+    if not isinstance(task_id, str) or not TASK_PATTERN.fullmatch(task_id):
+        return blocked("configured task id is invalid")
+    branch, claim = f"pilot/{task_id}", f"refs/lockcheck/task-{task_id}"
     task = f.get("task")
-    if (not isinstance(task, dict) or task.get("task_id") != TASK_ID
-            or task.get("branch") != TASK_BRANCH
-            or pilot_status._get(pr, "head", "ref") != TASK_BRANCH
-            or pilot_status._get(f.get("claim_ref"), "ref") != CLAIM_REF):
-        return blocked("not the T-003 task, branch and claim")
+    if (not isinstance(task, dict) or task.get("task_id") != task_id
+            or task.get("branch") != branch
+            or pilot_status._get(pr, "head", "ref") != branch
+            or pilot_status._get(f.get("claim_ref"), "ref") != claim):
+        return blocked(f"not the {task_id} task, branch and claim")
 
     # Existing pilot-status checks: claim provenance (3.1), ruleset, allowed
     # paths, trusted CI, PR snapshot consistency. Owner verdict comments only
@@ -465,6 +490,17 @@ def _evaluate(f, repo, owner, reviewer, implementer):
     problem = _approval_gate(f.get("rules"))
     if problem:
         return blocked(problem)
+
+    # Stage scope (T-004 G-1): on the same snapshot, after the file and
+    # comment lists were proven complete above, before any reviewer evidence.
+    records = _comment_records(f)
+    if records is None:
+        return blocked("edit provenance of comments is incomplete")
+    _, problem = stage_scope.stage_scope_problem(
+        task, f.get("files"), f.get("comments"), records, owner, task_id,
+        comments_recheck=f.get("comments_recheck"))
+    if problem:
+        return blocked(f"stage scope: {problem}")
 
     # Reviewer provenance (3.2).
     pr_author = pilot_status._get(pr, "user", "login")
