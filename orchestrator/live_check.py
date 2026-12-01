@@ -40,9 +40,24 @@ def _clean(text):
     return " ".join(str(text).replace("`", "'").split())
 
 
+# Markdown characters that can start emphasis, links, images, tables, headings
+# or code; each is shown literally after a backslash.
+_MARKDOWN = re.compile(r"([\\`*_\[\]~|!#])")
+
+
+def _literal(text):
+    """Reason text as literal Markdown: HTML is entity-escaped (so a comment
+    such as ``<!--`` or a tag cannot hide or add content) and Markdown syntax
+    characters are backslash-escaped (so no link, image, emphasis, heading or
+    table cell is formed). Reasons can contain repository data, for example
+    a changed file name in a file-scope rejection."""
+    text = _clean(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return _MARKDOWN.sub(r"\\\1", text)
+
+
 def render(decision, number, task_id):
     lines = [f"## Orchestrator live check: `{_clean(decision.status)}`", ""]
-    lines += [f"- {_clean(reason)}" for reason in decision.reasons] or ["- (no reason given)"]
+    lines += [f"- {_literal(reason)}" for reason in decision.reasons] or ["- (no reason given)"]
     actions = [f"`{_clean(a.kind)} {_clean(a.key)}`" for a in decision.actions] or ["none"]
     lines += ["", "| Detail | Value |", "|---|---|",
               f"| task | `{task_id}` |",

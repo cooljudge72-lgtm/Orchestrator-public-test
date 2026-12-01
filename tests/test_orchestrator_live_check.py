@@ -105,6 +105,48 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(text.count("`"), 2 * 4)
 
 
+class MarkupEscapingTests(unittest.TestCase):
+    """PR #21 review: reasons can carry repository data (a changed file name
+    in a file-scope rejection) and must render as literal text."""
+
+    def report_for_file(self, name):
+        f = base.make(files=[{"filename": "orchestrator/github_adapter.py", "status": "added"},
+                             {"filename": name, "status": "added"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            code, out = run(env(GITHUB_STEP_SUMMARY=str(summary)), client(f))
+            written = summary.read_text()
+        self.assertEqual(code, 0)
+        self.assertEqual(written, out.rstrip("\n") + "\n")
+        self.assertIn("`BLOCKED`", out)
+        return out
+
+    def test_html_comment_in_a_rejected_file_name_is_escaped(self):
+        out = self.report_for_file("<!--")
+        self.assertIn("- file outside the task's allowed paths: &lt;\\!--", out)
+        self.assertNotIn("<!--", out)
+        self.assertIn("| would request | none |", out)          # details still visible
+
+    def test_link_tag_and_table_markup_in_a_rejected_file_name_is_escaped(self):
+        out = self.report_for_file("[x](http://e) <b>|*y*_z_#")
+        self.assertIn("\\[x\\](http://e) &lt;b&gt;\\|\\*y\\*\\_z\\_\\#", out)
+        for raw in ("[x](", "<b>", ">|", "*y*", "_z_"):
+            self.assertNotIn(raw, out)
+
+    def test_no_reason_line_carries_active_markup(self):
+        hostile = ("<!-- hide", "<script>x</script>", "[l](http://e)", "![i](http://e/i.png)",
+                   "*e* _e_ ~~s~~", "# heading", "a | b", "&amp; &lt;", "back\\slash")
+        text = lc.render(ga.Decision(ga.BLOCKED, hostile, "a" * 40), 7, "T-009")
+        reasons = [line[2:] for line in text.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(reasons), len(hostile))
+        import re
+        for line in reasons:
+            with self.subTest(line=line):
+                self.assertNotRegex(line, r"[<>]")
+                self.assertNotRegex(line, r"(?<!\\)[\[\]*_~|!#`]")
+                self.assertNotRegex(line, r"&(?!amp;|lt;|gt;)")
+
+
 class FailClosedAndSecretTests(unittest.TestCase):
     def test_read_errors_block_and_never_print_the_token(self):
         class Failing:
