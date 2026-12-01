@@ -20,14 +20,34 @@ as **not observed**, never as passed. Running these checks activates nothing.
 ## Checkpoints and results
 | Id | Subject (PR, task) | Condition | Expected decision | Run id | Head | Observed | Match |
 |---|---|---|---|---|---|---|---|
-| L1 | #17, T-003 | merged PR | `BLOCKED` because the PR is not open; no "facts could not be read" | pending | | | |
-| L2a | Stage 4 PR, T-004 | no stage declaration | `BLOCKED`, stage scope: no declaration | pending | | | |
-| L2b | Stage 4 PR, T-004 | owner declares stage 1 | `BLOCKED`, stage scope: `docs/ORCHESTRATOR_LIVE_TEST.md` outside stages 1..1 | pending | | | |
-| L2c | Stage 4 PR, T-004 | owner declares stage 4, before review | `NEEDS_REVIEW` or `WAITING` | pending | | | |
-| L2d1 | Stage 4 PR, T-004 | owner adds `orchestrator-paused` | `PAUSED` | pending | | | |
-| L2d2 | Stage 4 PR, T-004 | owner removes the label | the L2c decision again | pending | | | |
-| L2e | Stage 4 PR, T-004 | Codex review with findings, if one occurs | `NEEDS_REVISION` with one `REQUEST_FIX` key; the verdict is not reused after a new push | pending | | | |
-| L2f | Stage 4 PR, T-004 | clean Codex review, green CI | `READY_FOR_OWNER`, matching `pilot-status` on the same head after the owner's verdict | pending | | | |
+| L1 | #17, T-003 | merged PR | `BLOCKED` because the PR is not open; no "facts could not be read" | 46747059916 | `b86f1e7` | `BLOCKED`: pull request is not open (or already merged) | yes |
+| L2a | #22, T-004 | no stage declaration | `BLOCKED`, stage scope: no declaration | 46747139079 | `0b4dcd6` | `BLOCKED`: stage scope: no owner stage declaration (ORCHESTRATOR-STAGE) on the pull request | yes |
+| L2b | #22, T-004 | owner declares stage 1 (comment 7326119476) | `BLOCKED`, stage scope: `docs/ORCHESTRATOR_LIVE_TEST.md` outside stages 1..1 | 46748341619 | `0b4dcd6` | `BLOCKED`: stage scope: path outside stages 1..1: `docs/ORCHESTRATOR_LIVE_TEST.md` | yes |
+| L2c | #22, T-004 | owner declares stage 4 (comment 7326462490), before review | `NEEDS_REVIEW` or `WAITING` | 46750887201 | `0b4dcd6` | `NEEDS_REVIEW`: no completed reviewer verdict for the head | yes |
+| L2d1 | #22, T-004 | owner added `orchestrator-paused` (22:04:17Z) | `PAUSED` | 46756673623, 46756798562 | `0b4dcd6` | `PAUSED`: pull request carries the 'orchestrator-paused' label (both runs) | yes |
+| L2d2 | #22, T-004 | owner removed the label (22:14:31Z) | the L2c decision again | 46758561181, 46759025923 | `0b4dcd6` | `NEEDS_REVIEW`: no completed reviewer verdict for the head (both runs) | yes |
+| L2e | #22, T-004 | Codex review with findings, if one occurs | `NEEDS_REVISION` with one `REQUEST_FIX` key; the verdict is not reused after a new push | pending | | | |
+| L2f | #22, T-004 | clean Codex review, green CI | `READY_FOR_OWNER`, matching `pilot-status` on the same head after the owner's verdict | pending | | | |
+
+All runs above are owner-dispatched (`cooljudge72-lgtm`, `workflow_dispatch`) on `main` at
+`0d7bb32`, with conclusion `success`, on 2026-12-01. Observed text is copied from each run's
+summary as rendered (the summary escapes Markdown characters such as `_`). L2e and L2f follow
+the Codex review of this PR's final head.
+
+## What the observations show
+- **L1:** the runner reads every fact before deciding, so this decision proves that every live read
+  succeeded with the workflow token. That includes the REST reads, the fixed GraphQL edit-provenance
+  query, the second comment read, the branch activity history, the reviewer permission and the
+  pinned ruleset. A failed read would report "facts could not be read".
+- **L2a:** the ruleset pin, including `current_user_can_bypass == "never"` for the workflow token,
+  runs before the stage gate, so it passed live.
+- **L2b:** the owner declaration was accepted as valid (unedited, posted directly, fresh in both REST
+  reads and in GraphQL), and the path rule rejected the stage 4 path. The summary shows the escaped
+  Markdown of the Stage 3 fix.
+- **L2c and L2d2:** the stage gate, push provenance (complete implementer-only history ending at the
+  head), reviewer provenance, edit provenance and head history all passed live. The decision
+  stopped only at the missing reviewer verdict.
+- **L2d1:** the kill switch worked; the label pauses every evaluation.
 
 ## Pass rule (criteria 4.3 and 4.4)
 Every observed decision must match. A mismatch or a failed read stops the test: it is reported and
