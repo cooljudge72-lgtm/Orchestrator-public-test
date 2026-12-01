@@ -6,8 +6,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WF = ROOT / ".github" / "workflows"
 PINNED = re.compile(r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40}(\s|$)")
-ALLOWED = {"tests.yml", "verify-lock.yml", "claim-task.yml", "pilot-status.yml"}
-MANUAL_ONLY = ("verify-lock.yml", "claim-task.yml", "pilot-status.yml")
+ALLOWED = {"tests.yml", "verify-lock.yml", "claim-task.yml", "pilot-status.yml",
+           "orchestrator-live-check.yml"}                  # T-004 Stage 3 (read-only)
+MANUAL_ONLY = ("verify-lock.yml", "claim-task.yml", "pilot-status.yml",
+               "orchestrator-live-check.yml")
 
 
 def code(name):
@@ -94,6 +96,30 @@ class TestWorkflows(unittest.TestCase):
         text = code("pilot-status.yml")
         self.assertNotIn("write", text)
         self.assertIn("python -m lockcheck.pilot_status", text)
+
+    @unittest.skipUnless((WF / "orchestrator-live-check.yml").exists(), "live check not present")
+    def test_live_check_workflow_is_read_only(self):
+        """T-004 criterion 3.2."""
+        name = "orchestrator-live-check.yml"
+        text = code(name)
+        self.assertNotIn("write", text)
+        self.assertIn("\npermissions: {}\n", text)                  # nothing by default
+        job = text.split("\n    permissions:\n", 1)[1].split("\n    steps:", 1)[0]
+        granted = sorted(l.strip() for l in job.splitlines() if l.strip())
+        self.assertEqual(granted, ["actions: read", "checks: read", "contents: read",
+                                   "issues: read", "pull-requests: read"])
+        self.assertEqual(text.count("permissions:"), 2)
+        self.assertIn("timeout-minutes: 5", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("run: python -m orchestrator.live_check", text)
+        self.assertEqual(triggers(name).split(), ["workflow_dispatch:", "inputs:", "pr_number:",
+                         "description:", "Pull", "request", "number", "to", "evaluate",
+                         "required:", "true", "type:", "string", "task_id:", "description:",
+                         "Task", "id", "of", "the", "pull", "request,", "for", "example",
+                         "T-004", "required:", "true", "type:", "string"])
+        self.assertEqual(re.findall(r"\$\{\{\s*([\w.]+)\s*\}\}", text.split("\n    steps:", 1)[1]),
+                         ["github.token", "inputs.pr_number", "inputs.task_id"])
+        self.assertNotIn("secrets.", text)
 
     def test_inputs_never_interpolated_into_shell(self):
         for path in WF.glob("*.yml"):
