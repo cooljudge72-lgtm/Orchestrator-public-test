@@ -1,0 +1,39 @@
+{
+  "task_id": "T-005",
+  "title": "Automated agent coordination (A-1): review requests, fix delivery, owner notice",
+  "agent": "claude",
+  "branch": "pilot/T-005",
+  "allowed_paths": [
+    "docs/T005_CAPABILITIES.md",
+    "orchestrator/loop.py",
+    "tests/test_orchestrator_loop.py",
+    ".github/workflows/orchestrator-loop.yml",
+    "tests/test_workflows.py",
+    "orchestrator/delivery.py",
+    "tests/test_orchestrator_delivery.py",
+    "docs/ORCHESTRATOR_LOOP.md",
+    "tests/test_orchestrator_e2e.py",
+    "docs/T005_E2E.md"
+  ],
+  "stages": {
+    "1": [
+      "docs/T005_CAPABILITIES.md"
+    ],
+    "2": [
+      "orchestrator/loop.py",
+      "tests/test_orchestrator_loop.py",
+      ".github/workflows/orchestrator-loop.yml",
+      "tests/test_workflows.py"
+    ],
+    "3": [
+      "orchestrator/delivery.py",
+      "tests/test_orchestrator_delivery.py",
+      "docs/ORCHESTRATOR_LOOP.md"
+    ],
+    "4": [
+      "tests/test_orchestrator_e2e.py",
+      "docs/T005_E2E.md"
+    ]
+  },
+  "max_revision_rounds": 2
+}
