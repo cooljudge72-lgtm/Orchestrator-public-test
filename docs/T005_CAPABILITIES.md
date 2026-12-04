@@ -11,7 +11,7 @@ A probe without evidence is recorded as **not verified**, never as passed.
 |---|---|---|
 | V1 | The implementer's session is woken by GitHub events on subscribed PRs | PRs #17 to #23 |
 | V2 | The implementer has REST read/write (PRs, comments, runs, job logs, pushes to `pilot/*`); no GraphQL | PRs #20 to #23 opened through REST |
-| V3 | Codex does not review on PR open; reviews start after an `@codex review` comment | PRs #18 to #22 |
+| V3 | On PRs #18 to #22, Codex did not react to PR open; reviews started after an `@codex review` comment. **Refined by Stage 1:** since PR #23, Codex reacts to a PR opened by the implementer within seconds, but declines with "To use Codex here, create a Codex account and connect to github" | PRs #18 to #22; PR #23 comment 7395161205 (4 s after open); PR #24 comment 7418142860 (6 s after open) |
 | V4 | Codex output format and identity `chatgpt-codex-connector[bot]` (id 199175422) | T-003 and T-004 PRs |
 | V5 | The Codex App posts comments as the owner (`performed_via_github_app` set) | Comments 7292927852, 7328250369, 7396366997 |
 | V6 | REST review objects carry no `performed_via_github_app` field | `GET /pulls/{n}/reviews` |
@@ -24,9 +24,15 @@ A probe without evidence is recorded as **not verified**, never as passed.
 ## Probes
 | Probe | Assumption | Procedure | Result |
 |---|---|---|---|
-| P1 | A1: Codex reviews when the **implementer** comments `@codex review` | The implementer posts exactly one comment, `@codex review` plus the review-request marker, on this PR; then waits up to 30 minutes for Codex state, a receipt or a review of that head | pending |
-| P2 | A4: after the owner revokes the Codex App's user authorization (D-1), Codex still reviews when the implementer triggers it, and no new owner-attributed App activity appears | The owner performs D-1 and confirms on this PR; P1 is repeated on a new head of this PR | pending |
-| P3 | A3: the owner is notified of an @-mention by the implementer | The implementer posts one test mention of the owner; the owner confirms on this PR whether the notification arrived | pending |
+| P1 | A1: Codex reviews when the **implementer** comments `@codex review` | The implementer posts exactly one comment, `@codex review` plus the review-request marker, on this PR; then waits up to 30 minutes for Codex state, a receipt or a review of that head | **Failed: A1 is false.** The implementer comment 7418147250 (2026-12-04T16:54:48Z, head `112d55d`, posted through the `claude` App) was answered 4 s later by Codex comment 7418148845: "To use Codex here, create a Codex account and connect to github". No Codex state comment, receipt or review for the head followed |
+| P2 | A4: after the owner revokes the Codex App's user authorization (D-1), Codex still reviews when the implementer triggers it, and no new owner-attributed App activity appears | The owner performs D-1 and confirms on this PR; P1 is repeated on a new head of this PR | **Not performed:** stopped by criterion 1.5 after P1 failed |
+| P3 | A3: the owner is notified of an @-mention by the implementer | The implementer posts one test mention of the owner; the owner confirms on this PR whether the notification arrived | **Not performed:** stopped by criterion 1.5 after P1 failed |
+
+## Outcome
+P1 failed, so **T-005 stops after Stage 1** (criterion 1.5). Codex reviews only on requests from
+accounts that have a Codex account connected to GitHub. The implementer account has none, so the
+loop cannot request reviews without the owner. The owner decides an alternative in a revised
+specification. Stages 2 to 4 are not started.
 
 ## Stop rule (criterion 1.5)
 If P1 fails, T-005 stops after Stage 1 and the owner decides an alternative in a revised
