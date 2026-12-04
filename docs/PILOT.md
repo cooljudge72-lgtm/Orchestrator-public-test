@@ -83,13 +83,21 @@ one, is not merged.
 |---|---|---|---|
 | **Implementation** | `pilot/<TASK_ID>` | only the task's `allowed_paths` (and, for a staged task, only the declared stage's paths) | the full procedure above: claim, `pilot-status` `READY_FOR_OWNER`, stage gate, SHA-checked merge. Unchanged. |
 | **Specification** | `spec/<TASK_ID>` or `spec/<TASK_ID>-<suffix>` (lowercase letters and digits) | only `tasks/<TASK_ID>.md` and/or `tasks/<TASK_ID>.json`, for the **same** task id as the branch, added or modified; no deletion or rename | the specification merge procedure below |
-| **Governance** | the branch named in that PR's own bootstrap section | only the governance files that section names (`docs/PILOT.md`, `AGENTS.md`, `CLAUDE.md`, `lockcheck/`, `.github/workflows/`, rulesets) | a one-time bootstrap section in the PR itself, **and** the owner's direct authorization (see "Owner authentication") naming that branch and those files, **and** steps 2 to 7 of the specification merge procedure with a `GOV-<nnn>` identifier |
+| **Governance** | the branch named in that PR's own bootstrap section | only **non-executable** governance documents, and only those the section names, chosen from `docs/PILOT.md`, `AGENTS.md` and `CLAUDE.md` | a one-time bootstrap section in the PR itself, **and** the owner's direct authorization (see "Owner authentication") naming that branch and those files, **and** steps 2 to 7 of the specification merge procedure with a `GOV-<nnn>` identifier |
 
 A specification PR never changes code, tests, workflows, `lockcheck/`, other tasks' files,
 `AGENTS.md`, `CLAUDE.md` or `docs/`. A PR that does is not a specification PR, whatever its branch
 name. A bootstrap section written into a PR has no effect without the owner's direct authorization
-for that PR; it cannot authorize itself. `pilot-status` and the stage gate evaluate implementation PRs only (they reject other branches
-by design); they are not weakened and not bypassed, because no other class can change code.
+for that PR; it cannot authorize itself.
+
+**Executable changes are implementation PRs only.** Code, tests, `lockcheck/`, `.github/workflows/`
+and any other executable file change only through an implementation PR: a task whose
+`allowed_paths` list the files, a verified claim, `pilot-status` `READY_FOR_OWNER`, the stage gate
+for staged tasks, and a SHA-checked merge (as T-004 Stage 3 added a workflow). Neither the
+specification nor the governance class may change them. Rulesets are repository settings changed by
+the owner, not pull-request content. `pilot-status` and the stage gate evaluate implementation PRs
+only (they reject other branches by design); they are not weakened and not bypassed, because no
+other class can change executable files.
 
 ## Specification merge procedure (owner, SHA-checked)
 
@@ -103,9 +111,12 @@ by design); they are not weakened and not bypassed, because no other class can c
 4. **Independent review.** Codex reviews the exact head: its review state names the head, is
    `completed` with `has_any_findings: false`, and its receipt names the head. Findings start a
    revision round.
-5. **Revision limit.** At most 2 revision rounds per PR: distinct heads with a valid owner
-   `CODEX-REVIEW <TASK_ID> <head> CHANGES_REQUESTED` verdict. After that the PR is closed unmerged as
-   `BLOCKED`; a new attempt needs a new owner authorization.
+5. **Revision limit.** At most 2 revision rounds per PR. A round is a distinct head that receives a
+   valid owner `CODEX-REVIEW <TASK_ID> <head> CHANGES_REQUESTED` verdict. After the first and after
+   the second such verdict, the corrected head is reviewed and may be approved. If a third distinct
+   head receives `CHANGES_REQUESTED` (rounds greater than 2, as `pilot-status` counts them), the
+   process is exhausted: the PR is closed unmerged as `BLOCKED`, and a new attempt needs a new owner
+   authorization.
 6. **Owner verdict.** The newest owner verdict is exactly `CODEX-REVIEW <TASK_ID> <head> APPROVED`
    for the current head, posted directly (`performed_via_github_app` present and `null`) and unedited.
 7. **SHA-checked merge.** The owner approves and merges only while the PR head is still that head:
@@ -149,12 +160,13 @@ revision limit of an implementation PR, or authorize any implementation.
 - **Scope:** exactly one pull request, branch `governance/pilot-spec-procedure` → `main`, opened by
   the implementer identity `forclaudeacc-maker` under the owner's decision of 2026-12-04
   ("Option 2 — a permanent governance solution").
-- **Changes only** `docs/PILOT.md`: this section, the three sections above, and the matching rows
-  under "Enforced by GitHub vs. procedural" and "Known limitations". No code, workflow,
-  `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/` change.
-- **Merge gate:** steps 3 to 7 of the specification merge procedure, with identifier `GOV-001`
-  (verdict `CODEX-REVIEW GOV-001 <head> APPROVED`, posted directly), at most 2 revision rounds, and
-  a SHA-checked merge by the owner.
+- **Changes only** `docs/PILOT.md` (a non-executable governance document): this section, the three
+  sections above, and the matching rows under "Enforced by GitHub vs. procedural" and "Known
+  limitations". No code, test, workflow, `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/`
+  change.
+- **Merge gate:** steps 2 to 7 of the specification merge procedure, with identifier `GOV-001`
+  (verdict `CODEX-REVIEW GOV-001 <head> APPROVED`, posted directly), the revision limit of step 5,
+  and a SHA-checked merge by the owner.
 - **Ends** when that pull request is merged or closed. It grants nothing to any other PR. Any later
   governance change needs its own bootstrap section, authorized by the owner for that PR.
 
