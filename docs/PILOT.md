@@ -74,6 +74,102 @@ head, base, state or counts gives `BLOCKED` (run the status again).
 3. If the head changed, do not merge: wait for tests, a new verdict for the new head and a new
    `READY_FOR_OWNER`.
 
+## Pull request classes (governance amendment GOV-001)
+
+Every pull request into `main` belongs to exactly one class. A PR that fits no class, or more than
+one, is not merged.
+
+| Class | Branch | May change | Merge gate |
+|---|---|---|---|
+| **Implementation** | `pilot/<TASK_ID>` | only the task's `allowed_paths` (and, for a staged task, only the declared stage's paths) | the full procedure above: claim, `pilot-status` `READY_FOR_OWNER`, stage gate, SHA-checked merge. Unchanged. |
+| **Specification** | `spec/<TASK_ID>` or `spec/<TASK_ID>-<suffix>` (lowercase letters and digits) | only `tasks/<TASK_ID>.md` and/or `tasks/<TASK_ID>.json`, for the **same** task id as the branch, added or modified; no deletion or rename | the specification merge procedure below |
+| **Governance** | the branch named in that PR's own bootstrap section | only **non-executable** governance documents, and only those the section names, chosen from `docs/PILOT.md`, `AGENTS.md` and `CLAUDE.md` | a one-time bootstrap section in the PR itself, **and** the owner's direct authorization (see "Owner authentication") naming that branch and those files, **and** steps 2 to 7 of the specification merge procedure with a `GOV-<nnn>` identifier |
+
+A specification PR never changes code, tests, workflows, `lockcheck/`, other tasks' files,
+`AGENTS.md`, `CLAUDE.md` or `docs/`. A PR that does is not a specification PR, whatever its branch
+name. A bootstrap section written into a PR has no effect without the owner's direct authorization
+for that PR; it cannot authorize itself.
+
+**Executable changes are implementation PRs only.** Code, tests, `lockcheck/`, `.github/workflows/`
+and any other executable file change only through an implementation PR: a task whose
+`allowed_paths` list the files, a verified claim, `pilot-status` `READY_FOR_OWNER`, the stage gate
+for staged tasks, and a SHA-checked merge (as T-004 Stage 3 added a workflow). Neither the
+specification nor the governance class may change them. Rulesets are repository settings changed by
+the owner, not pull-request content. `pilot-status` and the stage gate evaluate implementation PRs
+only (they reject other branches by design); they are not weakened and not bypassed, because no
+other class can change executable files.
+
+## Specification merge procedure (owner, SHA-checked)
+
+1. **Authorization.** The owner authorizes the specification PR for a named task directly: in the
+   implementer's chat, or in a comment typed on github.com (see "Owner authentication" below).
+2. **Scope check.** The PR's complete file list (`changed_files` equals the listed files) contains
+   only the class's allowed files, and no file is deleted or renamed. The owner checks it on the
+   PR's "Files changed" page before approving; the implementer reports the list with SHA-256 hashes.
+3. **Ruleset.** `main`'s ruleset applies unchanged: pull request, one approval of the latest push,
+   `unittest` from GitHub Actions (integration 15368), no bypass.
+4. **Independent review.** Codex reviews the exact head: its review state names the head, is
+   `completed` with `has_any_findings: false`, and its receipt names the head. Findings start a
+   revision round.
+5. **Revision limit.** At most 2 revision rounds per PR. A round is a distinct head that receives a
+   valid owner `CODEX-REVIEW <TASK_ID> <head> CHANGES_REQUESTED` verdict. After the first and after
+   the second such verdict, the corrected head is reviewed and may be approved. If a third distinct
+   head receives `CHANGES_REQUESTED` (rounds greater than 2, as `pilot-status` counts them), the
+   process is exhausted: the PR is closed unmerged as `BLOCKED`, and a new attempt needs a new owner
+   authorization.
+6. **Owner verdict.** The newest owner verdict is exactly `CODEX-REVIEW <TASK_ID> <head> APPROVED`
+   for the current head, posted directly (`performed_via_github_app` present and `null`) and unedited.
+7. **SHA-checked merge.** The owner approves and merges only while the PR head is still that head:
+   `gh pr merge <PR> --merge --match-head-commit <head>`, or, in the web UI, after confirming the
+   latest commit. Nothing merges automatically.
+
+This procedure grants nothing beyond the specification files. It does not create a claim, change a
+revision limit of an implementation PR, or authorize any implementation.
+
+## Owner authentication and App impersonation (A7 evidence rule)
+
+- **Valid owner authorization** is given only directly: in the implementer's chat, or in a comment
+  typed on github.com, with `performed_via_github_app` present and `null`, and unedited.
+- **Never authorization:** an owner-attributed comment posted through a GitHub App (for example the
+  ChatGPT/Codex connector `chatgpt-codex-connector`). Such a comment is never a verdict, a stage
+  declaration, a claim or an approval of anything. It may serve only as a review request.
+- **Revoking an App's user authorization counts as done only on affirmative evidence**, both of:
+  1. the owner states, in a directly typed comment on the PR concerned, that the App no longer
+     appears under Settings → Applications → Authorized GitHub Apps; and
+  2. after that, the owner deliberately asks the App to post a harmless test comment on that PR,
+     and the attempt fails: no comment attributed to the owner through the App appears, and the
+     owner records the App's error message. If the comment appears, the revocation is **not** done.
+     If the App asks the owner to authorize it again, the owner declines; accepting re-opens the
+     channel and voids the evidence.
+
+  An observation period without App activity is **never** evidence that the channel is gone.
+  Without both items, the channel is treated as live.
+- **Residual risks (documented, not resolved by this rule):**
+  - Pull-request reviews and merges carry no `performed_via_github_app` attribution through REST, so
+    an approval or merge made through an App with the owner's user authorization would be
+    indistinguishable from the owner's own. Approving or merging through the App has not been
+    observed and is not tested (unsafe); the affirmative revocation evidence is the only control.
+  - The evidence shows that comment posting fails; it cannot prove what other paths the App might
+    have, and it holds only until the owner authorizes the App again.
+  - The App **installation** (the reviewer bot) keeps its own write permissions. Its pushes are
+    blocked for the Orchestrator by T-004 push provenance; the ruleset and the owner's approval
+    remain the merge gate.
+
+## Governance amendment GOV-001: bootstrap (one-time)
+
+- **Scope:** exactly one pull request, branch `governance/pilot-spec-procedure` → `main`, opened by
+  the implementer identity `forclaudeacc-maker` under the owner's decision of 2026-12-04
+  ("Option 2 — a permanent governance solution").
+- **Changes only** `docs/PILOT.md` (a non-executable governance document): this section, the three
+  sections above, and the matching rows under "Enforced by GitHub vs. procedural" and "Known
+  limitations". No code, test, workflow, `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/`
+  change.
+- **Merge gate:** steps 2 to 7 of the specification merge procedure, with identifier `GOV-001`
+  (verdict `CODEX-REVIEW GOV-001 <head> APPROVED`, posted directly), the revision limit of step 5,
+  and a SHA-checked merge by the owner.
+- **Ends** when that pull request is merged or closed. It grants nothing to any other PR. Any later
+  governance change needs its own bootstrap section, authorized by the owner for that PR.
+
 ## Enforced by GitHub vs. procedural
 
 | Control | Enforced by |
@@ -84,6 +180,8 @@ head, base, state or counts gives `BLOCKED` (run the status again).
 | One claim per task | GitHub create-reference (verified atomic) |
 | Codex really reviewed; verdict relayed verbatim; merge only after `READY_FOR_OWNER` and SHA check | **Procedure (owner)** |
 | Claude starts only after a claim and changes only allowed files | **Procedure**, checked afterwards by `pilot-status` |
+| Specification PRs change only one task's `tasks/<TASK_ID>.md`/`.json`; Codex review, owner verdict and SHA check before merge | **Procedure (owner)**, plus the GitHub ruleset |
+| Owner authorization only when given directly; App-posted owner comments never count; App revocation only on affirmative evidence | **Procedure (owner and implementer)** |
 
 ## Known limitations of this pilot
 
@@ -119,3 +217,9 @@ head, base, state or counts gives `BLOCKED` (run the status again).
   `performed_via_github_app` for app-made writes. Full separation needs a separate implementer
   account, owner approval required by the ruleset, and native PR reviews (migration stages B–E).
 - The claim proves exclusivity per task, not which agent instance performed the work.
+- **Specification PR scope is checked by people, not code.** `pilot-status` evaluates implementation
+  PRs only, so a specification PR's file list is checked by the owner (step 2) and the reviewer. The
+  ruleset still requires the PR, an approval and `unittest`.
+- **App impersonation (GOV-001).** While a GitHub App holds the owner's user authorization, it can
+  post comments as the owner (observed: `chatgpt-codex-connector`), and approvals or merges through
+  it would be indistinguishable through REST. See "Owner authentication and App impersonation".
