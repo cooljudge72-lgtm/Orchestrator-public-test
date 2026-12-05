@@ -111,6 +111,25 @@ other class can change executable files.
 4. **Independent review.** Codex reviews the exact head: its review state names the head, is
    `completed` with `has_any_findings: false`, and its receipt names the head. Findings start a
    revision round.
+
+   **Null-state rule (GOV-002).** If the review state names the head and is `completed`, but
+   `has_any_findings` and `has_unresolved_findings` are both `null`, step 4 is met only when all of
+   the following hold for that head:
+   1. a Codex receipt (a `codex-review-receipt:v1` comment by `chatgpt-codex-connector[bot]`),
+      created after the head was pushed, names the head by its SHA or a prefix of at least 10 hex
+      characters, and states that no issues were found;
+   2. no receipt that names the head reports findings or suggestions;
+   3. Codex left no pull-request review and no review comment whose `commit_id` is the head;
+   4. the `unittest` check run on the head completed with conclusion `success`.
+
+   The implementer reports this evidence in the PR (state comment id and text, receipt ids, the
+   review and review-comment lists for the head, the check run), and the owner checks it before the
+   verdict. In every other case step 4 is not met: a state naming another head, a status other than
+   `completed`, a `true` flag, one flag `null` and the other not, a missing or unclear receipt, or a
+   receipt naming another head. Stated findings start a revision round. If the evidence is only
+   missing or unclear, the owner may ask for a new review of the same head. This rule applies only
+   to step 4 of this procedure. It does not change `pilot-status`, the implementation procedure or
+   the revision limit.
 5. **Revision limit.** At most 2 revision rounds per PR. A round is a distinct head that receives a
    valid owner `CODEX-REVIEW <TASK_ID> <head> CHANGES_REQUESTED` verdict. After the first and after
    the second such verdict, the corrected head is reviewed and may be approved. If a third distinct
@@ -170,6 +189,22 @@ revision limit of an implementation PR, or authorize any implementation.
 - **Ends** when that pull request is merged or closed. It grants nothing to any other PR. Any later
   governance change needs its own bootstrap section, authorized by the owner for that PR.
 
+## Governance amendment GOV-002: bootstrap (one-time)
+
+- **Scope:** exactly one pull request, branch `governance/codex-null-state` → `main`, opened by the
+  implementer identity `forclaudeacc-maker` under the owner's authorization of 2026-12-05 ("GOV-002
+  limited to docs/PILOT.md"), after two clean Codex receipts on PR #25 left the review state's
+  finding flags `null`.
+- **Changes only** `docs/PILOT.md` (a non-executable governance document): the null-state rule in
+  step 4, this section, and one entry under "Known limitations". No code, test, workflow,
+  `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/` change.
+- **Merge gate:** steps 2 to 7 of the specification merge procedure **as it reads on `main` before
+  this pull request**, so step 4 requires `has_any_findings: false`. The null-state rule added here
+  does not apply to this pull request. Identifier `GOV-002` (verdict
+  `CODEX-REVIEW GOV-002 <head> APPROVED`, posted directly), the revision limit of step 5, and a
+  SHA-checked merge by the owner.
+- **Ends** when that pull request is merged or closed. It grants nothing to any other PR.
+
 ## Enforced by GitHub vs. procedural
 
 | Control | Enforced by |
@@ -223,3 +258,8 @@ revision limit of an implementation PR, or authorize any implementation.
 - **App impersonation (GOV-001).** While a GitHub App holds the owner's user authorization, it can
   post comments as the owner (observed: `chatgpt-codex-connector`), and approvals or merges through
   it would be indistinguishable through REST. See "Owner authentication and App impersonation".
+- **Null review state (GOV-002).** Codex sometimes completes a clean review without setting its
+  finding flags (observed twice on PR #25, head `8017082`). The null-state rule then relies on the
+  receipt's text and on the absence of Codex reviews for the head. Receipts are bot comments that
+  Codex can edit, and their wording is not a stable interface, so an unclear receipt blocks rather
+  than passes.
