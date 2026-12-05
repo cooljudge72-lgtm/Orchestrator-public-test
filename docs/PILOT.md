@@ -112,9 +112,24 @@ other class can change executable files.
    `completed` with `has_any_findings: false`, and its receipt names the head. Findings start a
    revision round.
 
+   **Edit provenance of reviewer evidence (GOV-002, T-003 criterion 3.10).** Repository writers,
+   including the implementer, can edit any PR comment or review, and an edited bot comment keeps its
+   bot author. So step 4 is met only if every comment and review by Codex on the PR, including the
+   review state comment and every receipt, was never edited, or every edit in its complete edit
+   history was made by the pinned reviewer identity (`chatgpt-codex-connector[bot]`, id 199175422,
+   type `Bot`). An edit by any other identity, a missing or unknown editor, or an edit history that
+   cannot be shown complete (a further page, counts not matching) blocks. The owner checks this
+   before the verdict with the fixed read-only query `EDIT_PROVENANCE_QUERY` in
+   `orchestrator/github_adapter.py` (T-003 criterion 3.9), for example through `gh api graphql`, and
+   applies the same rules as that adapter: the comment text read through REST must not be newer than
+   the history, and a REST edit the history does not show blocks. Equal REST `created_at` and
+   `updated_at` are never enough on their own, because REST shows no editor. The implementer reports
+   the REST ids and times only as supporting data. Codex updates its state comment in place, so that
+   comment is normally edited, and only by Codex.
+
    **Null-state rule (GOV-002).** If the review state names the head and is `completed`, but
    `has_any_findings` and `has_unresolved_findings` are both `null`, step 4 is met only when all of
-   the following hold for that head:
+   the following hold for that head, in addition to the edit-provenance rule above:
    1. a Codex receipt (a `codex-review-receipt:v1` comment by `chatgpt-codex-connector[bot]`),
       created after the head was pushed, names the head by its SHA or a prefix of at least 10 hex
       characters, and states that no issues were found;
@@ -125,11 +140,11 @@ other class can change executable files.
    The implementer reports this evidence in the PR (state comment id and text, receipt ids, the
    review and review-comment lists for the head, the check run), and the owner checks it before the
    verdict. In every other case step 4 is not met: a state naming another head, a status other than
-   `completed`, a `true` flag, one flag `null` and the other not, a missing or unclear receipt, or a
-   receipt naming another head. Stated findings start a revision round. If the evidence is only
-   missing or unclear, the owner may ask for a new review of the same head. This rule applies only
-   to step 4 of this procedure. It does not change `pilot-status`, the implementation procedure or
-   the revision limit.
+   `completed`, a `true` flag, one flag `null` and the other not, a missing or unclear receipt, a
+   receipt naming another head, or edit provenance that is not shown. Stated findings start a
+   revision round. If the evidence is only missing or unclear, the owner may ask for a new review
+   of the same head. This rule applies only to step 4 of this procedure. It does not change
+   `pilot-status`, the implementation procedure or the revision limit.
 5. **Revision limit.** At most 2 revision rounds per PR. A round is a distinct head that receives a
    valid owner `CODEX-REVIEW <TASK_ID> <head> CHANGES_REQUESTED` verdict. After the first and after
    the second such verdict, the corrected head is reviewed and may be approved. If a third distinct
@@ -195,12 +210,13 @@ revision limit of an implementation PR, or authorize any implementation.
   implementer identity `forclaudeacc-maker` under the owner's authorization of 2026-12-05 ("GOV-002
   limited to docs/PILOT.md"), after two clean Codex receipts on PR #25 left the review state's
   finding flags `null`.
-- **Changes only** `docs/PILOT.md` (a non-executable governance document): the null-state rule in
-  step 4, this section, and one entry under "Known limitations". No code, test, workflow,
-  `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/` change.
+- **Changes only** `docs/PILOT.md` (a non-executable governance document): the edit-provenance rule
+  and the null-state rule in step 4, this section, and one entry under "Known limitations". No
+  code, test, workflow, `lockcheck/`, ruleset, `AGENTS.md`, `CLAUDE.md` or `tasks/` change.
 - **Merge gate:** steps 2 to 7 of the specification merge procedure **as it reads on `main` before
-  this pull request**, so step 4 requires `has_any_findings: false`. The null-state rule added here
-  does not apply to this pull request. Identifier `GOV-002` (verdict
+  this pull request**, so step 4 requires `has_any_findings: false`, **plus** the edit-provenance
+  rule added here, which only tightens step 4. The null-state rule added here does not apply to
+  this pull request. Identifier `GOV-002` (verdict
   `CODEX-REVIEW GOV-002 <head> APPROVED`, posted directly), the revision limit of step 5, and a
   SHA-checked merge by the owner.
 - **Ends** when that pull request is merged or closed. It grants nothing to any other PR.
@@ -260,6 +276,11 @@ revision limit of an implementation PR, or authorize any implementation.
   it would be indistinguishable through REST. See "Owner authentication and App impersonation".
 - **Null review state (GOV-002).** Codex sometimes completes a clean review without setting its
   finding flags (observed twice on PR #25, head `8017082`). The null-state rule then relies on the
-  receipt's text and on the absence of Codex reviews for the head. Receipts are bot comments that
-  Codex can edit, and their wording is not a stable interface, so an unclear receipt blocks rather
-  than passes.
+  receipt's text and on the absence of Codex reviews for the head. The receipt's wording is not a
+  stable interface, so an unclear receipt blocks rather than passes.
+- **Reviewer-evidence provenance is checked by the owner, not code (GOV-002).** For specification
+  and governance PRs the owner runs the fixed edit-provenance query; `pilot-status` does not. The
+  query reads at most 100 comments, reviews and edits per item, so a longer PR or history blocks.
+  A deleted comment leaves no trace in REST. Deletion cannot forge the state or a clean receipt,
+  which must exist with Codex-only edit histories, but in the null-state path a deleted Codex
+  review comment would escape condition 3; this residual risk is not resolved here.
