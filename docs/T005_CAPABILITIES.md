@@ -1,8 +1,9 @@
 # T-005 Stage 1: capability probes
 
-Specification: `tasks/T-005.md` revision 3 (merged at `b6eb92bc2ba0beb71053b87d374150ee1e787bd2`),
-criteria 1.1 to 1.5. Public repository `cooljudge72-lgtm/Orchestrator-public-test` only. This
-record contains only public repository metadata: comment ids, times, SHAs, run ids.
+Specification: `tasks/T-005.md` **revision 4** (merged at `aac8ef79cd549534f8db21b9e052eabdd57d9960`),
+criteria 1.1 to 1.5. Revision 3 (merged at `b6eb92b`) was the basis for probe P1. Public repository
+`cooljudge72-lgtm/Orchestrator-public-test` only. This record contains only public repository
+metadata: comment ids, times, SHAs, run ids.
 
 A probe without evidence is recorded as **not verified**, never as passed.
 
@@ -21,22 +22,31 @@ A probe without evidence is recorded as **not verified**, never as passed.
 | V10 | Job logs are readable through REST; job summaries are not | T-004 Stage 4 |
 | V11 | An owner-typed `@codex review` (no App) starts a Codex review | PR #23, comment 7396111112 |
 
+Revision 4 adds V12 (Codex declines the implementer's requests, from P1 below) and V13 (the ChatGPT
+GitHub connector is the Codex App acting with the owner's user authorization) to the specification.
+
 ## Probes
-| Probe | Assumption | Procedure | Result |
+| Probe | Assumption | Procedure (revision 4) | Result |
 |---|---|---|---|
-| P1 | A1: Codex reviews when the **implementer** comments `@codex review` | The implementer posts exactly one comment, `@codex review` plus the review-request marker, on this PR; then waits up to 30 minutes for Codex state, a receipt or a review of that head | **Failed: A1 is false.** The implementer comment 7418147250 (2026-12-04T16:54:48Z, head `112d55d`, posted through the `claude` App) was answered 4 s later by Codex comment 7418148845: "To use Codex here, create a Codex account and connect to github". No Codex state comment, receipt or review for the head followed |
-| P2 | A4: after the owner revokes the Codex App's user authorization (D-1), Codex still reviews when the implementer triggers it, and no new owner-attributed App activity appears | The owner performs D-1 and confirms on this PR; P1 is repeated on a new head of this PR | **Not performed:** stopped by criterion 1.5 after P1 failed |
-| P3 | A3: the owner is notified of an @-mention by the implementer | The implementer posts one test mention of the owner; the owner confirms on this PR whether the notification arrived | **Not performed:** stopped by criterion 1.5 after P1 failed |
+| P1 | A1: Codex reviews when the **implementer** comments `@codex review` | The implementer posts exactly one comment, `@codex review` plus the review-request marker, on this PR; then waits up to 30 minutes for Codex state, a receipt or a review of that head | **Failed: A1 is false** (V12). The implementer comment 7418147250 (2026-12-04T16:54:48Z, head `112d55d`, posted through the `claude` App) was answered 4 s later by Codex comment 7418148845: "To use Codex here, create a Codex account and connect to github". No Codex state comment, receipt or review for the head followed. **Addressed by revision 4:** the owner types the review request (Option 1, criterion 1.1); the implementer posts no further `@codex review` |
+| P2 | A4 and A7: after the owner revokes the Codex App's user authorization (D-1), the connector can no longer post as the owner, and an owner-typed `@codex review` still starts a review | Criterion 1.2, on this PR, in order: (a) the owner performs D-1 and confirms in a directly typed comment that `chatgpt-codex-connector` is gone from Authorized GitHub Apps; (b) a deliberate test post through the connector fails, the error is recorded, and re-authorization is declined; (c) on a new head, an owner-typed `@codex review` starts a review; (d) no owner-attributed App comment appears on any open `pilot/*` or `spec/*` PR from D-1 on | **NOT VERIFIED.** D-1 has not been authorized or performed, so (a) to (d) produced no evidence. A4 and A7 are unverified, R-3 stays open, and activation stays blocked |
+| P3 | A3: the owner is notified of an @-mention by the implementer | The implementer posts one test mention of the owner on this PR; the owner confirms on this PR whether the notification arrived | **Verified: A3 holds.** The implementer comment 7465357125 (2026-12-06T21:33:59Z, head `c28d2df`, posted through the `claude` App, no `@codex`) mentioned the owner once. The owner confirmed receipt in comment 7465459030 (2026-12-06T21:40:40Z), posted directly (`performed_via_github_app` null) and unedited, naming comment 7465357125 and head `c28d2df` |
 
 ## Outcome
-P1 failed, so **T-005 stops after Stage 1** (criterion 1.5). Codex reviews only on requests from
-accounts that have a Codex account connected to GitHub. The implementer account has none, so the
-loop cannot request reviews without the owner. The owner decides an alternative in a revised
-specification. Stages 2 to 4 are not started.
+- P1 failed; revision 4 adopts the owner-typed review request, so review requests stay one owner
+  step per head.
+- P3 verified: notices that mention the owner reach the owner through GitHub, in addition to the
+  implementer's chat report.
+- P2 not verified: A4, A7 and R-3 remain open.
 
-## Stop rule (criterion 1.5)
-If P1 fails, T-005 stops after Stage 1 and the owner decides an alternative in a revised
-specification. If P2 fails, activation remains blocked; Stages 2 to 4 proceed only on the owner's
-explicit decision.
+Under criterion 1.5, Stages 2 to 4 start only after Stage 1 is merged and the owner authorizes them.
+Without P2 verified by the affirmative evidence of criterion 1.2, activation stays blocked.
+
+## Stop rule (criterion 1.5, revision 4)
+- The P1 failure is resolved by revision 4 (Option 1). Stage 1 continues with P2 and P3.
+- If P2 fails, activation remains blocked. Stages 2 to 4 may proceed only on the owner's explicit
+  decision.
+- If P3 fails, all notices are chat-only (A3).
+- Stages 2 to 4 start only after Stage 1 is merged and the owner authorizes them.
 
 Live activation: **BLOCKED**.
