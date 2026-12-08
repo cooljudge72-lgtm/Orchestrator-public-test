@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parent.parent
 WF = ROOT / ".github" / "workflows"
 PINNED = re.compile(r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40}(\s|$)")
 ALLOWED = {"tests.yml", "verify-lock.yml", "claim-task.yml", "pilot-status.yml",
-           "orchestrator-live-check.yml"}                  # T-004 Stage 3 (read-only)
+           "orchestrator-live-check.yml",                  # T-004 Stage 3 (read-only)
+           "orchestrator-loop.yml"}                        # T-005 Stage 2 (read-only)
 MANUAL_ONLY = ("verify-lock.yml", "claim-task.yml", "pilot-status.yml",
                "orchestrator-live-check.yml")
 
@@ -120,6 +121,50 @@ class TestWorkflows(unittest.TestCase):
         self.assertEqual(re.findall(r"\$\{\{\s*([\w.]+)\s*\}\}", text.split("\n    steps:", 1)[1]),
                          ["github.token", "inputs.pr_number", "inputs.task_id"])
         self.assertNotIn("secrets.", text)
+
+    @unittest.skipUnless((WF / "orchestrator-loop.yml").exists(), "loop workflow not present")
+    def test_loop_workflow_is_read_only(self):
+        """T-005 criterion 2.1."""
+        name = "orchestrator-loop.yml"
+        text = code(name)
+        # Only the Design 1 triggers, with exactly these types.
+        self.assertEqual(triggers(name).split(), [
+            "pull_request_target:", "types:", "[opened,", "synchronize,", "reopened,", "closed,",
+            "labeled,", "unlabeled]",
+            "issue_comment:", "types:", "[created,", "edited,", "deleted]",
+            "workflow_run:", "workflows:", "[tests]", "types:", "[completed]"])
+        # Nothing by default; one job, which reads only.
+        self.assertNotIn("write", text)
+        self.assertIn("\npermissions: {}\n", text)
+        self.assertEqual(text.count("permissions:"), 2)
+        jobs = text.split("\njobs:\n", 1)[1]
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):\s*$", jobs), ["evaluate"])
+        job = jobs.split("\n    permissions:\n", 1)[1].split("\n    steps:", 1)[0]
+        granted = sorted(l.strip() for l in job.splitlines() if l.strip())
+        self.assertEqual(granted, ["actions: read", "checks: read", "contents: read",
+                                   "issues: read", "pull-requests: read"])
+        # main only: one checkout, a fixed ref, no credentials kept, never the PR head.
+        steps = jobs.split("\n    steps:", 1)[1]
+        self.assertEqual(steps.count("actions/checkout@"), 1)
+        self.assertEqual(re.findall(r"\n\s+ref:\s*(.*)", text), ["main"])
+        self.assertIn("persist-credentials: false", steps)
+        for head in ("head.sha", "head.ref", "head_sha", "head_branch", "github.sha",
+                     "github.head_ref", "refs/pull", "repository:"):
+            self.assertNotIn(head, text, head)
+        # Timeout and one concurrency group per PR (actions are pinned: checked above).
+        self.assertIn("\n    timeout-minutes: 5\n", jobs)
+        concurrency = text.split("\nconcurrency:\n", 1)[1].split("\njobs:", 1)[0]
+        self.assertIn("group: orchestrator-loop-${{ github.event.pull_request.number || "
+                      "github.event.issue.number || github.event.workflow_run.pull_requests[0]"
+                      ".number || github.run_id }}", concurrency)
+        self.assertIn("cancel-in-progress: false", concurrency)
+        # No secret but github.token; no event value reaches a shell or the environment.
+        self.assertNotIn("secrets.", text)
+        self.assertEqual(re.findall(r"\$\{\{\s*([^}]*?)\s*\}\}", steps), ["github.token"])
+        self.assertNotIn("github.event", steps)
+        self.assertEqual([l.strip() for l in steps.splitlines() if l.strip().startswith("run:")],
+                         ["run: python -m orchestrator.loop"])
+        self.assertIn("if: github.repository == 'cooljudge72-lgtm/Orchestrator-public-test'", jobs)
 
     def test_inputs_never_interpolated_into_shell(self):
         for path in WF.glob("*.yml"):
