@@ -32,6 +32,8 @@ Any failure, ambiguity or stale evidence means nothing is due.
 
 import argparse
 import base64
+import datetime
+import decimal
 import json
 import re
 import subprocess
@@ -292,15 +294,30 @@ def newest_decision(reader, number):
     raise NothingDue(f"no loop decision for this pull request in the newest {RUN_BOUND} runs")
 
 
+def utc_instant(value):
+    """A UTC timestamp as a comparable value with its full fractional-second
+    precision (any number of digits), or None when it is malformed."""
+    if not isinstance(value, str) or not provenance.TIMESTAMP.fullmatch(value):
+        return None
+    whole, _, fraction = value[:-1].partition(".")
+    try:
+        moment = datetime.datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    return moment, decimal.Decimal("0." + (fraction or "0"))
+
+
 def freshness_problem(decision, *, pushed_at, comments, reviews, main_sha):
-    """'' when ``evaluated_at`` covers the head push, every comment and review,
-    and the decision was made by the current ``main``."""
+    """'' when ``evaluated_at`` is not earlier than the head push, any comment
+    or any review (compared with full precision, so even a fraction of a
+    second later is newer), and the decision was made by the current ``main``."""
     times = [pushed_at] + [c.get("updated_at") for c in comments] \
         + [r.get("submitted_at") for r in reviews]
-    if not all(isinstance(t, str) and provenance.TIMESTAMP.fullmatch(t) for t in times):
+    instants = [utc_instant(t) for t in times]
+    evaluated = utc_instant(decision["evaluated_at"])
+    if evaluated is None or any(i is None for i in instants):
         return "a push, comment or review time is missing or malformed"
-    newest = max(t.split(".")[0].rstrip("Z") + "Z" for t in times)
-    if decision["evaluated_at"] < newest:
+    if evaluated < max(instants):
         return "decision is older than the latest push, comment or review"
     if decision["main_sha"] != main_sha:
         return "decision was made by older loop code (main moved)"

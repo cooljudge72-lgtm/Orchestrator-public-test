@@ -462,8 +462,43 @@ class RetrievalFreshnessTests(unittest.TestCase):
         self.assertIn("older than the latest", w.plan().reasons[0])
         w = World()
         w.comments = [comment(1, OWNER_USER, "same second", updated=EVALUATED)]
-        w.activity[0]["timestamp"] = "2026-12-08T12:00:00.900Z"
-        self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])        # equal (whole seconds) is fresh
+        w.activity[0]["timestamp"] = EVALUATED
+        w.reviews = [dict(codex_review(OLD), submitted_at="2026-12-08T12:00:00.000Z")]
+        self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])        # exactly equal is fresh
+
+    def test_a_fraction_of_a_second_later_is_newer(self):
+        """PR #29 review: fractional seconds are kept; less than a second is still newer."""
+        for later in ("2026-12-08T12:00:00.900Z", "2026-12-08T12:00:00.001Z",
+                      "2026-12-08T12:00:00.0000001Z"):
+            for where in ("push", "comment", "review"):
+                with self.subTest(later=later, where=where):
+                    w = World(decision(ga.NEEDS_REVISION))
+                    w.reviews = [codex_review(HEAD)]
+                    if where == "push":
+                        w.activity[0]["timestamp"] = later
+                    elif where == "comment":
+                        w.comments = [comment(1, OWNER_USER, "hello", updated=later)]
+                    else:
+                        w.reviews = [codex_review(HEAD, submitted=later)]
+                    p = w.plan()
+                    self.assertEqual(p.due, ())
+                    self.assertIn("older than the latest", p.reasons[0])
+
+    def test_earlier_fractions_stay_fresh(self):
+        w = World(decision(ga.NEEDS_REVISION))
+        w.reviews = [codex_review(HEAD, submitted="2026-12-08T11:59:59.9999999Z")]
+        w.activity[0]["timestamp"] = "2026-12-08T11:59:59.999Z"
+        w.comments = [comment(1, OWNER_USER, "hi", updated="2026-12-08T11:59:59Z")]
+        self.assertEqual(kinds(w.plan()), [dl.FIX])
+
+    def test_utc_instant(self):
+        a = dl.utc_instant("2026-12-08T12:00:00Z")
+        self.assertEqual(a, dl.utc_instant("2026-12-08T12:00:00.000Z"))
+        self.assertLess(a, dl.utc_instant("2026-12-08T12:00:00.0000001Z"))
+        self.assertLess(dl.utc_instant("2026-12-08T11:59:59.999999999Z"), a)
+        for bad in (None, "", "2026-12-08 12:00:00Z", "2026-12-08T12:00:00", "2026-13-40T12:00:00Z",
+                    "2026-12-08T12:00:00.Z", 5):
+            self.assertIsNone(dl.utc_instant(bad), bad)
 
     def test_head_push_time_must_be_known(self):
         w = World()
