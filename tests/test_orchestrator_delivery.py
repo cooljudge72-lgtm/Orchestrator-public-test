@@ -53,7 +53,7 @@ def line(d):
 def log(*lines):
     body = ["2026-12-08T12:00:01.0000000Z Current runner version: '2.338.2'",
             "2026-12-08T12:00:02.0000000Z ##[group]Run python -m orchestrator.loop"]
-    return "﻿" + "\n".join(body + list(lines) + ["2026-12-08T12:00:06.0Z ## Orchestrator loop"]) + "\n"
+    return "\ufeff" + "\n".join(body + list(lines) + ["2026-12-08T12:00:06.0Z ## Orchestrator loop"]) + "\n"
 
 
 def run(rid, event="issue_comment", branch="main", path=dl.LOOP_WORKFLOW, conclusion="success",
@@ -112,7 +112,7 @@ class World:
                           "timestamp": "2026-12-08T11:00:00Z", "actor": {"login": IMPL}}]
         self.main = MAIN
         self.workflow = {"path": dl.LOOP_WORKFLOW, "state": "active"}
-        self.active = {s: 0 for s in dl.NOT_COMPLETED}
+        self.active = {s: [] for s in dl.NOT_COMPLETED}
         self.runs = runs if runs is not None else [run(500)]
         self.logs = logs if logs is not None else {500: log(line(d or decision()))}
 
@@ -120,8 +120,9 @@ class World:
         f = self.fake
         f.routes.clear()
         f.texts.clear()
-        for s, n in self.active.items():
-            f.routes[f"{RUNS}?status={s}&per_page=1"] = {"total_count": n, "workflow_runs": []}
+        for s, runs in self.active.items():
+            f.routes[f"{RUNS}?status={s}&per_page=100"] = {"total_count": len(runs),
+                                                           "workflow_runs": runs}
         for page in range(1, 11):
             f.routes[f"{RUNS}?status=completed&per_page=100&page={page}"] = {
                 "workflow_runs": self.runs[(page - 1) * 100:page * 100]}
@@ -386,8 +387,18 @@ class RetrievalLineTests(unittest.TestCase):
             with self.subTest(text=text[:60]):
                 self.assertEqual(dl.decision_lines(log(text)), [])
                 self.assertIn("no loop decision", World(logs={500: log(text)}).plan().reasons[0])
-        self.assertEqual(dl.decision_lines("﻿" + line(decision()) + "\r\n"),
+        self.assertEqual(dl.decision_lines("\ufeff" + line(decision()) + "\r\n"),
                          [json.dumps(decision(), separators=(",", ":"))])
+
+    def test_only_newline_separates_log_lines(self):
+        """Review hardening: a line separator other than "\\n" inside one log
+        line cannot start a forged decision line."""
+        forged = line(decision(ga.READY))
+        for sep in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                text = log(f"2026-12-08T12:00:04.0Z note{sep}{forged}")
+                self.assertEqual(dl.decision_lines(text), [])
+                self.assertIn("no loop decision", World(logs={500: text}).plan().reasons[0])
 
     def test_malformed_or_duplicate_key_json_means_nothing_due(self):
         good = json.dumps(decision(), separators=(",", ":"))
@@ -436,8 +447,51 @@ class RetrievalFreshnessTests(unittest.TestCase):
         for status in dl.NOT_COMPLETED:
             with self.subTest(status=status):
                 w = World()
-                w.active[status] = 1
+                w.active[status] = [run(600, status=status, conclusion=None)]
                 self.assertIn("queued or in progress", w.plan().reasons[0])
+
+    def test_completed_action_required_runs_never_block(self):
+        """PR #29 review: the status filter also matches conclusions, and
+        action_required is the conclusion of a completed run."""
+        self.assertNotIn("action_required", dl.NOT_COMPLETED)
+        old = run(400, conclusion="action_required")
+        for status in dl.NOT_COMPLETED:
+            with self.subTest(status=status):
+                w = World(runs=[run(500), old])
+                w.active[status] = [copy.deepcopy(old)]           # listed, but completed
+                self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])
+                self.assertFalse(any("status=action_required" in p for _, p, _ in w.fake.requests))
+
+    def test_active_run_list_must_be_complete_and_well_formed(self):
+        w = World()
+        r = w.reader()
+        w.fake.routes[f"{RUNS}?status=waiting&per_page=100"] = {
+            "total_count": 2, "workflow_runs": [run(400, conclusion="action_required")]}
+        self.assertIn("incomplete", dl.due_actions(r, NUMBER).reasons[0])
+        for listed in ([{"id": 601}], [run(601, status=None)], "x", [1]):
+            with self.subTest(listed=listed):
+                w = World()
+                r = w.reader()
+                w.fake.routes[f"{RUNS}?status=queued&per_page=100"] = {
+                    "total_count": 1, "workflow_runs": listed}
+                self.assertEqual(dl.due_actions(r, NUMBER).due, ())
+
+    def test_a_run_that_starts_during_retrieval_means_nothing_due(self):
+        w = World()
+        r = w.reader()
+        path = f"{RUNS}?status=in_progress&per_page=100"
+        replies = iter([{"total_count": 0, "workflow_runs": []},
+                        {"total_count": 1, "workflow_runs": [run(601, status="in_progress",
+                                                                 conclusion=None)]}])
+        original = w.fake.request
+
+        def request(method, p, body=None):
+            if p == path:
+                w.fake.requests.append((method, p, body))
+                return next(replies), {}
+            return original(method, p, body)
+        w.fake.request = request
+        self.assertIn("queued or in progress", dl.due_actions(r, NUMBER).reasons[0])
 
     def test_bound_of_fifty_runs(self):
         decided = {1: log(line(decision()))}
@@ -521,7 +575,7 @@ class RetrievalFreshnessTests(unittest.TestCase):
         self.assertIn("malformed", dl.due_actions(r, NUMBER).reasons[0])
         w = World()
         r = w.reader()
-        w.fake.routes[f"{RUNS}?status=queued&per_page=1"] = {}
+        w.fake.routes[f"{RUNS}?status=queued&per_page=100"] = {}
         self.assertIn("malformed", dl.due_actions(r, NUMBER).reasons[0])
 
     def test_non_pilot_or_fork_pr(self):

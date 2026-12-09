@@ -53,7 +53,10 @@ LOOP_WORKFLOW = ".github/workflows/orchestrator-loop.yml"
 LOOP_JOB = "evaluate"
 TRIGGERS = frozenset(loop.EVENTS)
 RUN_BOUND = 50
-NOT_COMPLETED = ("queued", "in_progress", "waiting", "requested", "pending", "action_required")
+# Run *statuses* that mean a run is not finished. ``action_required`` is not one
+# of them: it is a final conclusion of a completed run, and the REST ``status``
+# filter matches a status or a conclusion (PR #29 review).
+NOT_COMPLETED = ("queued", "in_progress", "waiting", "requested", "pending")
 DECISION_PREFIX = loop.DECISION_PREFIX
 DECISION_KEYS = frozenset({"pr", "task", "head", "status", "reasons", "actions",
                            "evaluated_at", "main_sha"})
@@ -155,7 +158,10 @@ def decision_lines(log):
     if not isinstance(log, str):
         raise NothingDue("job log is not text")
     out = []
-    for raw in log.lstrip("﻿").splitlines():
+    # GitHub separates log lines with "\n" only. str.splitlines() would also
+    # split inside one line at \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029,
+    # which could make text within a line look like a separate decision line.
+    for raw in log.lstrip("\ufeff").split("\n"):
         m = LOG_LINE.fullmatch(raw.rstrip("\r"))
         if m and m.group(1).startswith(DECISION_PREFIX):
             out.append(m.group(1)[len(DECISION_PREFIX):])
@@ -235,13 +241,20 @@ def _runs_path(query):
 
 
 def _no_active_runs(reader):
+    """Raise unless no loop run of any PR is queued or in progress. Each listed
+    run's own ``status`` decides; a run that is ``completed`` (whatever its
+    conclusion) never blocks. A malformed or incomplete list is ambiguous."""
     for status in NOT_COMPLETED:
-        data = reader.call("GET", _runs_path(f"status={status}&per_page=1"))
+        data = reader.call("GET", _runs_path(f"status={status}&per_page=100"))
         count = data.get("total_count") if isinstance(data, dict) else None
-        if not _is_int(count):
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not _is_int(count) or not isinstance(runs, list) \
+                or not all(isinstance(r, dict) for r in runs):
             raise NothingDue("loop run list is malformed")
-        if count:
+        if any(r.get("status") != "completed" for r in runs):
             raise NothingDue("a loop run is queued or in progress")
+        if count > len(runs):
+            raise NothingDue("loop run list is incomplete")
 
 
 def _completed_runs(reader):
@@ -368,6 +381,7 @@ def retrieve(reader, number):
                                 main_sha=state["main_sha"])
     if problem:
         raise NothingDue(problem)
+    _no_active_runs(reader)          # again: a run that started during retrieval wins
     state["run_id"] = run["id"]
     return decision, state
 
