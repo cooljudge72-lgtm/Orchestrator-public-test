@@ -107,7 +107,7 @@ class World:
         self.pr = {"number": NUMBER, "state": "open", "merged": False, "labels": [],
                    "head": {"ref": f"pilot/{TASK}", "sha": HEAD, "repo": {"full_name": REPO}}}
         self.task = {"task_id": TASK, "max_revision_rounds": 2}
-        self.comments, self.reviews = [], []
+        self.comments, self.reviews, self.timeline = [], [], []
         self.activity = [{"activity_type": "push", "ref": f"refs/heads/pilot/{TASK}", "after": HEAD,
                           "timestamp": "2026-12-08T11:00:00Z", "actor": {"login": IMPL}}]
         self.main = MAIN
@@ -140,6 +140,7 @@ class World:
         f.routes[f"/repos/{REPO}/activity?ref=refs%2Fheads%2Fpilot%2F{TASK}&direction=desc"
                  "&per_page=100"] = self.activity
         f.routes[f"/repos/{REPO}/git/ref/heads/main"] = {"object": {"sha": self.main}}
+        f.routes[f"/repos/{REPO}/issues/{NUMBER}/timeline?per_page=100"] = self.timeline
         f.routes[f"/repos/{REPO}/actions/workflows/orchestrator-loop.yml"] = self.workflow
         f.routes[f"/repos/{REPO}/compare/{HEAD}...{NEW}"] = {"status": "ahead"}
         f.routes[f"/repos/{REPO}/compare/{OLD}...{HEAD}"] = {"status": "ahead"}
@@ -650,6 +651,93 @@ class PrewriteTests(unittest.TestCase):
         self.assertIn("does not descend", dl.fast_forward_problem(HEAD, [NEW, OLD]))
         for bad in ([], None, ["x"], (NEW, 5)):
             self.assertIn("malformed", dl.fast_forward_problem(HEAD, bad))
+
+
+def label_event(kind="unlabeled", user=OWNER_USER, name=ga.PAUSE_LABEL, app=None, keep_app=True,
+                created="2026-12-08T11:50:00Z"):
+    event = {"event": kind, "actor": copy.deepcopy(user), "label": {"name": name},
+             "created_at": created}
+    if keep_app:
+        event["performed_via_github_app"] = app
+    return event
+
+
+class PauseRemovalTests(unittest.TestCase):
+    """Stage 4 finding: label events reach the loop only through
+    pull_request_target runs, which never give a trusted decision, so the agent
+    applies rule 2.4 itself, when planning and before every write."""
+
+    NON_OWNER_REMOVALS = (
+        label_event(user=IMPL_USER), label_event(user=BOT), label_event(user={"login": OWNER, "type": "Bot"}),
+        label_event(app=APP), label_event(keep_app=False),
+        {"event": "unlabeled", "label": {"name": ga.PAUSE_LABEL}, "performed_via_github_app": None,
+         "created_at": "2026-12-08T11:50:00Z"})
+
+    def test_a_pause_removal_by_anyone_but_the_owner_blocks_every_write(self):
+        for removal in self.NON_OWNER_REMOVALS:
+            with self.subTest(removal=removal):
+                for d in (decision(), decision(ga.READY)):
+                    w = World(d)
+                    w.timeline = [label_event("labeled", user=IMPL_USER), removal]
+                    self.assertIn("removed by someone other than the owner",
+                                  dl.prewrite_problem(w.reader(), NUMBER, HEAD))
+                    p = w.plan()
+                    self.assertEqual(p.due, ())
+                    self.assertIn("removed by someone other than the owner", p.reasons[0])
+
+    def test_the_same_rule_as_the_loop(self):
+        allowed = (label_event(), label_event(user=IMPL_USER, name="documentation"),
+                   label_event("labeled", user=IMPL_USER))
+        for timeline in [[e] for e in self.NON_OWNER_REMOVALS + allowed]:
+            with self.subTest(timeline=timeline):
+                facts = {"comments": [], "comments_recheck": [], "reviews": [], "pr_timeline": timeline}
+                self.assertEqual(bool(dl.pause_removal_problem(timeline)),
+                                 bool(loop.loop_problem(facts)))
+
+    def test_owner_removal_and_other_labels_do_not_block(self):
+        w = World()
+        w.timeline = [label_event("labeled"), label_event(),
+                      label_event(user=IMPL_USER, name="documentation"),
+                      {"event": "committed", "sha": HEAD}]
+        self.assertEqual(dl.prewrite_problem(w.reader(), NUMBER, HEAD), "")
+        self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])
+
+    def test_label_changes_alone_do_not_make_a_decision_stale(self):
+        w = World()
+        w.timeline = [label_event("labeled", name="documentation", created="2026-12-08T12:00:30Z"),
+                      label_event(created="2026-12-08T12:00:40Z")]       # the owner's own removal
+        self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])
+
+    def test_malformed_timeline_or_label_events_mean_nothing_due(self):
+        bad_timelines = (["x"], [1], [{"event": "unlabeled", "actor": OWNER_USER,
+                                       "performed_via_github_app": None,
+                                       "created_at": "2026-12-08T11:50:00Z"}],
+                         [label_event(name=None)])
+        for timeline in bad_timelines:
+            with self.subTest(timeline=timeline):
+                w = World()
+                w.timeline = timeline
+                self.assertEqual(w.plan().due, ())
+        w = World()
+        r = w.reader()
+        w.fake.routes[f"/repos/{REPO}/issues/{NUMBER}/timeline?per_page=100"] = RuntimeError("down")
+        self.assertEqual(dl.prewrite_problem(r, NUMBER, HEAD), "live state could not be read: RuntimeError")
+        self.assertEqual(dl.due_actions(r, NUMBER).due, ())
+        w = World()
+        r = w.reader()
+        w.fake.routes[f"/repos/{REPO}/issues/{NUMBER}/timeline?per_page=100"] = {"not": "a list"}
+        self.assertNotEqual(dl.prewrite_problem(r, NUMBER, HEAD), "")
+
+    def test_non_owner_unpause_after_a_fresh_decision(self):
+        """The Stage 4 scenario: the decision predates the pause; then the owner
+        pauses and someone else removes the label. No write follows."""
+        w = World(decision())
+        self.assertEqual(kinds(w.plan()), [dl.REVIEW_DUE])
+        w.timeline = [label_event("labeled", created="2026-12-08T12:00:10Z"),
+                      label_event(user=IMPL_USER, created="2026-12-08T12:00:20Z")]
+        self.assertEqual(w.plan().due, ())
+        self.assertIn("removed by someone other than the owner",
+                      dl.prewrite_problem(w.reader(), NUMBER, HEAD))
 
 
 class ReadOnlyTests(unittest.TestCase):

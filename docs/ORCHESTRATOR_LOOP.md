@@ -37,7 +37,8 @@ back from GitHub.
    - run `plan` again, so the head and the markers are read again;
    - run `python -m orchestrator.delivery recheck <PR> <head>`. It must print `"ok": true`: the PR
      is open and unmerged, its head is the decided head, it carries no `orchestrator-paused`
-     label, and the loop workflow is `active`.
+     label, no one but the owner (acting directly) ever removed that label, and the loop workflow
+     is `active`.
 3. Only then write, exactly once per key.
 
 ## Write surface (Design 2; nothing else)
@@ -77,6 +78,8 @@ Notices start with an @-mention and carry an HTML marker. They are never parsed 
 - The PR is closed or merged, or its head changed (checked again before every write and before a
   push).
 - The PR carries `orchestrator-paused`, or the loop workflow is disabled (treated as `PAUSED`).
+- The `orchestrator-paused` label was ever removed by anyone but the owner acting directly (loop
+  rule 2.4, applied by the agent when planning and before every write).
 - No trusted decision: no successful `orchestrator-loop` run on `main` whose single `evaluate`
   job log has exactly one decision line naming the PR among the newest 50 completed runs; several
   decision lines; malformed or duplicate-key JSON; another PR, task or head.
@@ -98,6 +101,10 @@ a duplicate marker from a race is harmless because the key deduplicates it.
   3.1 (`head_branch` is `main`) those runs are never decision sources. Decisions come from
   `issue_comment` and `workflow_run` runs. Whether a `workflow_run` run that follows a PR's `tests`
   run is listed on `main` is to be observed in Stage 4.
+- Label events reach the loop only as `pull_request_target` runs, which never give a trusted
+  decision, so an earlier decision stays fresh after a label change. The agent therefore checks the
+  label itself before every write and refuses if anyone but the owner, acting directly, removed
+  the pause label (found by the Stage 4 simulation).
 - An untrusted or failed run is skipped. If it was the run for a comment deletion, the deletion is
   not reflected until the next trusted run. Pushes, comments and reviews are covered by the
   freshness check; close, merge, pause and a disabled workflow by the pre-write re-check.
