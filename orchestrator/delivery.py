@@ -337,6 +337,30 @@ def freshness_problem(decision, *, pushed_at, comments, reviews, main_sha):
     return ""
 
 
+def pause_removal_problem(timeline, owner=OWNER):
+    """'' unless a removal of the pause label was not made by the owner acting
+    directly: the loop's rule 2.4, applied by the agent itself. Label events
+    reach the loop only through ``pull_request_target`` runs, which never give
+    a trusted decision (docs/ORCHESTRATOR_LOOP.md, "Known limits"), so an older
+    decision can still be fresh after someone else removed the pause."""
+    if not isinstance(timeline, list) or not all(isinstance(e, dict) for e in timeline):
+        return "pull request timeline is missing or malformed"
+    for event in timeline:
+        if event.get("event") != "unlabeled":
+            continue
+        label = event.get("label")
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            return "an unlabeled event has no label name"
+        if label["name"] != ga.PAUSE_LABEL:
+            continue
+        actor = event.get("actor")
+        if not (isinstance(actor, dict) and actor.get("login") == owner
+                and actor.get("type") == "User" and "performed_via_github_app" in event
+                and event["performed_via_github_app"] is None):
+            return f"the {ga.PAUSE_LABEL!r} label was removed by someone other than the owner"
+    return ""
+
+
 def _push_time(activity, branch, head):
     for entry in activity:
         if (isinstance(entry, dict) and entry.get("ref") == f"refs/heads/{branch}"
@@ -362,7 +386,9 @@ def read_state(reader, number):
     reviews = paginate(reader, f"/repos/{REPO}/pulls/{number}/reviews")
     activity = paginate(reader, provenance.activity_path(REPO, head_ref))
     ref = reader.call("GET", f"/repos/{REPO}/git/ref/heads/main")
+    timeline = paginate(reader, f"/repos/{REPO}/issues/{number}/timeline")
     return {"pr": pr, "task_id": m.group(1), "task": task, "comments": comments,
+            "timeline": timeline,
             "reviews": reviews, "pushed_at": _push_time(activity, head_ref, head),
             "main_sha": pilot_status._get(ref, "object", "sha")}
 
@@ -376,6 +402,9 @@ def retrieve(reader, number):
     for name in ("comments", "reviews"):
         if not all(isinstance(i, dict) for i in state[name]):
             raise NothingDue(f"{name} are malformed")
+    problem = pause_removal_problem(state["timeline"])
+    if problem:
+        raise NothingDue(problem)
     problem = freshness_problem(decision, pushed_at=state["pushed_at"],
                                 comments=state["comments"], reviews=state["reviews"],
                                 main_sha=state["main_sha"])
@@ -538,7 +567,8 @@ def due_actions(reader, number):
 
 def prewrite_problem(reader, number, head):
     """'' only if, read directly now: the PR is open and unmerged, its head is
-    ``head``, it is not paused, and the loop workflow is active."""
+    ``head``, it is not paused, no one but the owner (acting directly) ever
+    removed the pause label, and the loop workflow is active."""
     try:
         pr = reader.call("GET", f"/repos/{REPO}/pulls/{number}")
         if not isinstance(pr, dict) or pr.get("number") != number:
@@ -552,6 +582,9 @@ def prewrite_problem(reader, number, head):
             return "pull request labels are malformed"
         if ga.PAUSE_LABEL in labels:
             return f"pull request carries the {ga.PAUSE_LABEL!r} label"
+        problem = pause_removal_problem(paginate(reader, f"/repos/{REPO}/issues/{number}/timeline"))
+        if problem:
+            return problem
         wf = reader.call("GET", f"/repos/{REPO}/actions/workflows/orchestrator-loop.yml")
         if not isinstance(wf, dict) or wf.get("path") != LOOP_WORKFLOW:
             return "loop workflow read does not match"
