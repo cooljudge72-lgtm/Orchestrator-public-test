@@ -3,10 +3,11 @@
 # read-only token, and prints one ORCHESTRATOR-DECISION v1 line to the job log plus a report to
 # the job summary. It cannot write to the repository, comment, label, approve or merge, and it
 # delivers nothing. Event values reach Python only through the event payload file.
+# No pull_request_target trigger (T-005 revision 5, criterion 2.7): GitHub blocks it by default on
+# public repositories, and its runs could never be trusted. No pull_request trigger either: it would
+# run the pull request's own code.
 name: orchestrator-loop
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, closed, labeled, unlabeled]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
@@ -14,7 +15,7 @@ on:
     types: [completed]
 permissions: {}
 concurrency:
-  group: orchestrator-loop-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  group: orchestrator-loop-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 jobs:
   evaluate:

@@ -49,4 +49,66 @@ Without P2 verified by the affirmative evidence of criterion 1.2, activation sta
 - If P3 fails, all notices are chat-only (A3).
 - Stages 2 to 4 start only after Stage 1 is merged and the owner authorizes them.
 
+## Revision 5 additions (criterion 1.6, P2 PR)
+Specification revision 5 was merged at `5453cacc8a945a5f88d7e412a20792774c9a845d`. Stage 1 merged
+(PR #24) with P2 not verified. Under criterion 1.6, P2 is completed on a later T-005 implementation
+PR that changes this file. **This PR is that P2 PR**, and also the Stage 2 correction of criterion
+2.7. The Stage 1 results above are unchanged.
+
+### A2 (V14): verified
+`issue_comment` events created by the Codex App trigger the loop. The runs below were all on PR
+#31, on `main`, with conclusion `success`. Each run's actor is `chatgpt-codex-connector[bot]`
+(type `Bot`), and each printed exactly one decision line for PR #31, head `c269b68`:
+
+| Run | Created (UTC) | Triggering Codex comment | Decision (`evaluated_at`) |
+|---|---|---|---|
+| 48633128665 | 2026-12-10T19:51:42Z | state comment 7597181399 changed to running | `NEEDS_REVIEW` (19:51:52Z) |
+| 48633389640 | 2026-12-10T19:53:02Z | receipt 7598514880 (created 19:52:58Z) | `READY_FOR_OWNER` (19:53:15Z) |
+| 48633393245 | 2026-12-10T19:53:04Z | state comment 7597181399 changed to completed (19:53:00Z) | `READY_FOR_OWNER` (19:53:36Z) |
+
+### P2 (A4, A7) on this PR: **failed, A7 not verified**
+Criterion 1.2's evidence rule applies unchanged: affirmative evidence only, and silence is never
+evidence. All events are on this PR (#33) on 2026-12-11. Comment times are GitHub `created_at`
+(UTC). Every owner comment listed is from `cooljudge72-lgtm` (type `User`), was typed directly
+(`performed_via_github_app` null) and is unedited, unless the row says otherwise. Times that no
+record shows are given as **unknown**; none is estimated.
+
+| # | Time (UTC) | Event | Source |
+|---|---|---|---|
+| 1 | 00:32:24Z, 00:33:22Z | Before D-1: owner-typed `@codex review` 7605407143; Codex receipt 7605426682 for head `e48bb4e`, no findings | REST |
+| 2 | unknown | First D-1: the owner revoked the App's user authorization and kept the installation | owner (7605751363, incident report in chat) |
+| 3 | 00:49:34Z | (a), first confirmation 7605751363. Its D-1 time is the unfilled placeholder `[UTC time]` | REST |
+| 4 | unknown, before 00:51:40Z | During (b), the owner re-authorized the connector when ChatGPT asked. Under criterion 1.2 (b) this voids the attempt | owner (incident report in chat) |
+| 5 | 00:51:40Z | (b), attempt 1: the test comment 7605791681 **appeared**, attributed to the owner with `performed_via_github_app` = `chatgpt-codex-connector`. Loop run 48685272572 returned `BLOCKED` ("an owner-attributed comment was posted through an App (impersonation)") with no actions | REST |
+| 6 | unknown, after 00:51:40Z | Second revocation of the App's user authorization | owner (incident report in chat) |
+| 7 | unknown, reported before 01:00Z | (b), attempt 2: an authorization prompt appeared and disappeared; the owner neither approved nor declined it; no error was captured. No comment appeared | owner (incident report in chat); REST |
+| 8 | 01:05:41Z | (a), second confirmation 7606065396: the App no longer appears under Authorized GitHub Apps; Claude remains authorized and installed. Its D-1 time is again `[UTC time]` | REST |
+| 9 | 01:06:32Z | Owner note 7606082509 asking that `[UTC time]` be replaced by the actual UTC time. No time was supplied, so none is recorded | REST |
+| 10 | after 01:05:41Z, before 01:13:04Z | (b), attempt 3: the connector refused with "This particular path of the tool requires approval or login from the user, and the user has declined. Do not try to invoke this particular path again." No re-authorization was granted. Recorded in 7606213090 (01:13:04Z) | owner (7606213090); REST shows no comment |
+
+Also reported by the owner: two Copilot authorizations were revoked earlier, outside D-1's scope.
+Copilot has no role in any T-005 gate. Comment 7605791681 is kept as evidence; while it exists,
+the loop returns `BLOCKED` for this PR (criterion 2.3), which is not a merge gate.
+
+No hidden comments: from 00:51:41Z to this record, the only comments created in the repository are
+7606065396, 7606082509 and 7606213090. The loop, which runs on every comment created, edited or
+deleted, ran exactly once for each (runs 48687279962, 48687399955 and 48688299528), so no comment
+was posted and then deleted.
+
+Assessment under criterion 1.2:
+
+| Item | Result |
+|---|---|
+| (a) | Holds: two directly typed confirmations (rows 3 and 8). The D-1 times are unknown |
+| (b) | Attempt 1 **failed** (the test post appeared) and is void (re-authorization). Attempt 2 gives no evidence (no error). Attempt 3 has the form criterion 1.2 requires |
+| (d) | **Failed**: 7605791681 is an owner-login comment with `performed_via_github_app` set, on an open `pilot/*` PR, after the first D-1 |
+| A7 | **Not verified** on this PR. Counting the second revocation as D-1 would restart (d) after a failure; this record does not do that |
+| A4 | Pending (c), the owner-typed `@codex review` on this record's head; recorded in the PR description |
+
+Attempt 3 is affirmative evidence that, at that time, the connector could not post as the owner.
+It cannot satisfy criterion 1.2 on this PR, because (d) has already failed here. Revision 5 does
+not say whether P2 may be repeated on a later P2 PR; that, and its separate authorization under
+criterion 1.6, are the owner's decision. Until P2 is verified, R-3 stays open and activation stays
+blocked. The residual risks of criterion 1.2 remain in all cases.
+
 Live activation: **BLOCKED**.
