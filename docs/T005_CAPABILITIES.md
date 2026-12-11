@@ -112,3 +112,25 @@ criterion 1.6, are the owner's decision. Until P2 is verified, R-3 stays open an
 blocked. The residual risks of criterion 1.2 remain in all cases.
 
 Live activation: **BLOCKED**.
+
+## P2 on a second P2 PR (criterion 1.6): in progress, **not verified**
+The owner authorized this second P2 PR in the implementer's chat on 2026-12-11, after PR #33 merged
+at `d729c674366c9590ed9fe1e5a8ac309b9c880bae` with P2 failed. The PR #33 record above is unchanged
+and stays the audit trail of the first P2 PR. Criteria 1.2 and 1.6 apply unchanged.
+
+**D-1 for this PR** is the owner's second revocation of the App's user authorization (row 6 above:
+after 00:51:40Z, time unknown), confirmed in comment 7606065396 (01:05:41Z). No owner-attributed App
+comment has appeared since 00:51:41Z. The connector is not used except for the deliberate test in (b).
+
+| Step | Who | Evidence | Status |
+|---|---|---|---|
+| (a) | owner | a directly typed comment on this PR: the App does not appear under Settings → Applications → Authorized GitHub Apps, with the UTC time of that check | pending |
+| (b) | owner | a deliberate test post through the ChatGPT connector on this PR fails; the owner declines any authorization prompt and records the exact error in a directly typed comment | pending |
+| record commit | implementer | this file records (a) and (b) with comment ids and times | pending |
+| (c) = A4 | owner | an owner-typed `@codex review` on the record commit's head; recorded in the PR description | pending |
+| (d) | implementer | through REST, from D-1 to the merge: no owner-login comment with `performed_via_github_app` set on any open `pilot/*` or `spec/*` PR; recorded in the PR description | pending |
+
+A7 is verified only if (a), (b) and (d) hold, and A4 only by (c). Otherwise P2 is recorded as
+failed or not verified, R-3 stays open, and activation stays blocked.
+
+Live activation: **BLOCKED**.
