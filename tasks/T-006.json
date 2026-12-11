@@ -1,0 +1,17 @@
+{
+  "task_id": "T-006",
+  "title": "is_valid_isbn13: strict ISBN-13 check (first controlled live activation pilot)",
+  "agent": "claude",
+  "branch": "pilot/T-006",
+  "allowed_paths": [
+    "pilot/isbn.py",
+    "tests/test_isbn.py"
+  ],
+  "stages": {
+    "1": [
+      "pilot/isbn.py",
+      "tests/test_isbn.py"
+    ]
+  },
+  "max_revision_rounds": 2
+}
