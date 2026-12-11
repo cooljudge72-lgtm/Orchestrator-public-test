@@ -124,15 +124,15 @@ class TestWorkflows(unittest.TestCase):
 
     @unittest.skipUnless((WF / "orchestrator-loop.yml").exists(), "loop workflow not present")
     def test_loop_workflow_is_read_only(self):
-        """T-005 criterion 2.1."""
+        """T-005 criterion 2.1 (triggers as amended by revision 5, criterion 2.7)."""
         name = "orchestrator-loop.yml"
         text = code(name)
-        # Only the Design 1 triggers, with exactly these types.
+        # Only the Design 1 triggers of revision 5, with exactly these types.
         self.assertEqual(triggers(name).split(), [
-            "pull_request_target:", "types:", "[opened,", "synchronize,", "reopened,", "closed,",
-            "labeled,", "unlabeled]",
             "issue_comment:", "types:", "[created,", "edited,", "deleted]",
             "workflow_run:", "workflows:", "[tests]", "types:", "[completed]"])
+        for trigger in ("pull_request_target", "pull_request:", "push:", "schedule:"):
+            self.assertNotIn(trigger, triggers(name), trigger)
         # Nothing by default; one job, which reads only.
         self.assertNotIn("write", text)
         self.assertIn("\npermissions: {}\n", text)
@@ -154,9 +154,10 @@ class TestWorkflows(unittest.TestCase):
         # Timeout and one concurrency group per PR (actions are pinned: checked above).
         self.assertIn("\n    timeout-minutes: 5\n", jobs)
         concurrency = text.split("\nconcurrency:\n", 1)[1].split("\njobs:", 1)[0]
-        self.assertIn("group: orchestrator-loop-${{ github.event.pull_request.number || "
-                      "github.event.issue.number || github.event.workflow_run.pull_requests[0]"
-                      ".number || github.run_id }}", concurrency)
+        self.assertIn("group: orchestrator-loop-${{ github.event.issue.number || "
+                      "github.event.workflow_run.pull_requests[0].number || github.run_id }}",
+                      concurrency)
+        self.assertNotIn("pull_request.number", concurrency)
         self.assertIn("cancel-in-progress: false", concurrency)
         # No secret but github.token; no event value reaches a shell or the environment.
         self.assertNotIn("secrets.", text)

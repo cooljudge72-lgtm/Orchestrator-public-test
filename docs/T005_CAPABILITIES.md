@@ -49,4 +49,38 @@ Without P2 verified by the affirmative evidence of criterion 1.2, activation sta
 - If P3 fails, all notices are chat-only (A3).
 - Stages 2 to 4 start only after Stage 1 is merged and the owner authorizes them.
 
+## Revision 5 additions (criterion 1.6, P2 PR)
+Specification revision 5 was merged at `5453cacc8a945a5f88d7e412a20792774c9a845d`. Stage 1 merged
+(PR #24) with P2 not verified. Under criterion 1.6, P2 is completed on a later T-005 implementation
+PR that changes this file. **This PR is that P2 PR**, and also the Stage 2 correction of criterion
+2.7. The Stage 1 results above are unchanged.
+
+### A2 (V14): verified
+`issue_comment` events created by the Codex App trigger the loop. The runs below were all on PR
+#31, on `main`, with conclusion `success`. Each run's actor is `chatgpt-codex-connector[bot]`
+(type `Bot`), and each printed exactly one decision line for PR #31, head `c269b68`:
+
+| Run | Created (UTC) | Triggering Codex comment | Decision (`evaluated_at`) |
+|---|---|---|---|
+| 48633128665 | 2026-12-10T19:51:42Z | state comment 7597181399 changed to running | `NEEDS_REVIEW` (19:51:52Z) |
+| 48633389640 | 2026-12-10T19:53:02Z | receipt 7598514880 (created 19:52:58Z) | `READY_FOR_OWNER` (19:53:15Z) |
+| 48633393245 | 2026-12-10T19:53:04Z | state comment 7597181399 changed to completed (19:53:00Z) | `READY_FOR_OWNER` (19:53:36Z) |
+
+### P2 (A4, A7): in progress, **not verified**
+Criterion 1.2's evidence rule applies unchanged: affirmative evidence only, and silence is never
+evidence. The order follows criterion 1.6:
+
+| Step | Who | Evidence | Status |
+|---|---|---|---|
+| D-1 | owner | revoke `chatgpt-codex-connector` under Settings → Applications → **Authorized GitHub Apps**; keep the App under Installed GitHub Apps | pending |
+| (a) | owner | a directly typed comment on this PR confirming that the App no longer appears under Authorized GitHub Apps, with the time of D-1 | pending |
+| (b) | owner | a deliberate test post through the ChatGPT connector on this PR fails; the owner records the error in a directly typed comment and declines any re-authorization | pending |
+| record commit | implementer | this file records (a) and (b) with comment ids and times | pending |
+| (c) = A4 | owner | an owner-typed `@codex review` on the record commit's head; the PR description records whether Codex started a review of that head | pending |
+| (d) | implementer | through REST, from D-1 to the merge: no owner-login comment with `performed_via_github_app` set on any open `pilot/*` or `spec/*` PR; recorded in the PR description | pending |
+
+A7 is verified only if (a), (b) and (d) hold, and A4 only by (c). Otherwise P2 is recorded as
+failed or not verified, R-3 stays open, and activation stays blocked. The residual risks of
+criterion 1.2 remain in all cases.
+
 Live activation: **BLOCKED**.
